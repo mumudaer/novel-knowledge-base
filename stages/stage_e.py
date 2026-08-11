@@ -314,6 +314,11 @@ class StageE(BaseStage):
 
     def insert(self, results: Dict[str, List[Dict]]) -> Dict[str, int]:
         """将 Stage E 结果写入数据库"""
+        def _str(v):
+            if isinstance(v, list): return json.dumps(v, ensure_ascii=False)
+            if isinstance(v, dict): return json.dumps(v, ensure_ascii=False)
+            return str(v) if v is not None else ""
+
         cursor = self.db.connect().cursor()
         stats = {"macro_outlines": 0, "foreshadowing": 0, "state_tracker": 0, "chapter_functions": 0, "setting_evolutions": 0}
 
@@ -323,8 +328,8 @@ class StageE(BaseStage):
             beats_str = json.dumps(m.get("beats", []), ensure_ascii=False)
             cursor.execute(
                 "INSERT OR REPLACE INTO macro_outlines VALUES (?,?,?,?,?,?,?,?,?)",
-                (m_id, m["book_name"], m["category"], m["volume_index"],
-                 m["chapter_range"], m["theme"], m["conflict"], beats_str, m["arc"]),
+                (_str(m_id), _str(m["book_name"]), _str(m["category"]), _str(m["volume_index"]),
+                 _str(m["chapter_range"]), _str(m["theme"]), _str(m["conflict"]), _str(beats_str), _str(m["arc"])),
             )
             stats["macro_outlines"] += 1
 
@@ -350,11 +355,11 @@ class StageE(BaseStage):
             fs_id = generate_id(fs["book_name"], fs["hook_name"], fs.get("planted_chapter", ""), fs.get("resolved_chapter", ""))
             cursor.execute(
                 "INSERT OR REPLACE INTO plot_foreshadowing VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (fs_id, fs["book_name"], fs["hook_name"], fs.get("planted_chapter", ""),
-                 fs.get("planned_payoff", ""), fs.get("status", ""),
-                 fs.get("payoff_timing", ""), fs.get("scope_type", ""),
-                 fs.get("resolved_chapter", ""),
-                 fs.get("last_advanced_chapter", "")),
+                (_str(fs_id), _str(fs["book_name"]), _str(fs["hook_name"]), _str(fs.get("planted_chapter", "")),
+                 _str(fs.get("planned_payoff", "")), _str(fs.get("status", "")),
+                 _str(fs.get("payoff_timing", "")), _str(fs.get("scope_type", "")),
+                 _str(fs.get("resolved_chapter", "")),
+                 _str(fs.get("last_advanced_chapter", ""))),
             )
             stats["foreshadowing"] += 1
 
@@ -363,8 +368,8 @@ class StageE(BaseStage):
             es_id = generate_id(es["book_name"], es["entity_name"], es["chapter_range"])
             cursor.execute(
                 "INSERT OR IGNORE INTO entity_state_tracker VALUES (?,?,?,?,?)",
-                (es_id, es["book_name"], es["entity_name"], es["chapter_range"],
-                 es.get("current_state_json", "")),
+                (_str(es_id), _str(es["book_name"]), _str(es["entity_name"]), _str(es["chapter_range"]),
+                 _str(es.get("current_state_json", ""))),
             )
             stats["state_tracker"] += 1
 
@@ -373,10 +378,10 @@ class StageE(BaseStage):
             cf_id = generate_id(cf["book_name"], cf["chapter_id"])
             cursor.execute(
                 "INSERT OR REPLACE INTO chapter_functions VALUES (?,?,?,?,?,?,?,?)",
-                (cf_id, cf["book_name"], cf["chapter_id"], cf.get("function_type", ""),
-                 cf.get("pacing_type", ""),
-                 json.dumps(cf.get("structure_pattern", {}), ensure_ascii=False),
-                 cf.get("hook_type", ""), cf.get("hook_content", ""),
+                (_str(cf_id), _str(cf["book_name"]), _str(cf["chapter_id"]), _str(cf.get("function_type", "")),
+                 _str(cf.get("pacing_type", "")),
+                 _str(json.dumps(cf.get("structure_pattern", {}), ensure_ascii=False)),
+                 _str(cf.get("hook_type", "")), _str(cf.get("hook_content", "")),
                 ),
             )
             stats["chapter_functions"] += 1
@@ -386,10 +391,10 @@ class StageE(BaseStage):
             se_id = generate_id(se["book_name"], se["setting_module"], se["setting_entity"], se["chapter_range"])
             cursor.execute(
                 "INSERT OR REPLACE INTO setting_evolutions VALUES (?,?,?,?,?,?,?,?,?)",
-                (se_id, se["book_name"], se["setting_module"], se["setting_entity"],
-                 se["chapter_range"], se.get("evolution_type", ""),
-                 se.get("before_state", ""), se.get("after_state", ""),
-                 se.get("trigger_event", "")),
+                (_str(se_id), _str(se["book_name"]), _str(se["setting_module"]), _str(se["setting_entity"]),
+                 _str(se["chapter_range"]), _str(se.get("evolution_type", "")),
+                 _str(se.get("before_state", "")), _str(se.get("after_state", "")),
+                 _str(se.get("trigger_event", ""))),
             )
             stats["setting_evolutions"] += 1
 
