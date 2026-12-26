@@ -9,7 +9,7 @@ from typing import List, Dict, Any
 from tqdm import tqdm
 from stages.base import BaseStage
 from core.ollama_client import ollama_chat, safe_parse_json
-from core.utils import generate_id
+from core.utils import as_dict_list, generate_id
 
 logger = logging.getLogger(__name__)
 
@@ -211,11 +211,14 @@ class StageO(BaseStage):
             # 构建事件列表文本（用编号作为唯一标识，避免同名事件歧义）
             events_text = ""
             for i, event in enumerate(batch):
+                chars = event.get("characters_involved") or []
+                if not isinstance(chars, (list, tuple)):
+                    chars = [chars]
                 events_text += (
                     f"#{i+1} [{event.get('chapter_id', '')}] "
                     f"{event['event_name']}: {event.get('event_summary', '')} "
                     f"(类型:{event.get('event_type', '')}, "
-                    f"角色:{','.join(event.get('characters_involved', []))})\n"
+                    f"角色:{','.join(str(c) for c in chars)})\n"
                 )
 
             # 动态截断：滑动窗口批次可达60事件，按事件数调整字符预算
@@ -258,13 +261,13 @@ class StageO(BaseStage):
             try:
                 resp = ollama_chat(prompt, 0.2, "O")
                 data = safe_parse_json(resp)
-                if not data:
+                if not isinstance(data, dict):
                     continue
 
                 # 构建事件索引映射（编号 -> 事件）
                 index_to_event = {i + 1: e for i, e in enumerate(batch)}
 
-                for edge in data.get("causal_edges", []):
+                for edge in as_dict_list(data.get("causal_edges")):
                     source_idx = edge.get("source_index")
                     target_idx = edge.get("target_index")
 
@@ -330,20 +333,25 @@ class StageO(BaseStage):
             try:
                 resp = ollama_chat(hi_prompt, 0.2, "O")
                 data = safe_parse_json(resp)
-                if data:
-                    idx_map = {i+1: e for i, e in enumerate(high_sig)}
-                    for edge in data.get("causal_edges", []):
-                        si, ti = int(edge.get("source_index", 0)), int(edge.get("target_index", 0))
-                        if si in idx_map and ti in idx_map:
-                            edge_id = generate_id(self.book_name, idx_map[si]["id"], idx_map[ti]["id"])
-                            if not any(e["id"] == edge_id for e in all_edges):
-                                all_edges.append({
-                                    "id": edge_id, "book_name": self.book_name,
-                                    "source_event_id": idx_map[si]["id"],
-                                    "target_event_id": idx_map[ti]["id"],
-                                    "relation_type": edge.get("relation_type", ""),
-                                    "relation_detail": edge.get("relation_detail", ""),
-                                })
+                if not isinstance(data, dict):
+                    data = {}
+                idx_map = {i+1: e for i, e in enumerate(high_sig)}
+                for edge in as_dict_list(data.get("causal_edges")):
+                    try:
+                        si = int(edge.get("source_index", 0))
+                        ti = int(edge.get("target_index", 0))
+                    except (TypeError, ValueError):
+                        continue  # LLM 返回 ''/'#' 等非法编号时跳过该边
+                    if si in idx_map and ti in idx_map:
+                        edge_id = generate_id(self.book_name, idx_map[si]["id"], idx_map[ti]["id"])
+                        if not any(e["id"] == edge_id for e in all_edges):
+                            all_edges.append({
+                                "id": edge_id, "book_name": self.book_name,
+                                "source_event_id": idx_map[si]["id"],
+                                "target_event_id": idx_map[ti]["id"],
+                                "relation_type": edge.get("relation_type", ""),
+                                "relation_detail": edge.get("relation_detail", ""),
+                            })
             except Exception as e:
                 logger.warning(f"[阶段O] 全局因果归并失败: {e}")
 

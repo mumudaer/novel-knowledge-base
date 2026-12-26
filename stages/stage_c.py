@@ -10,7 +10,7 @@ import os
 from typing import List, Dict, Any
 from stages.base import BaseStage
 from core.ollama_client import ollama_chat, safe_parse_json
-from core.utils import generate_id
+from core.utils import as_dict_list, generate_id
 from config.settings import (
     STAGE_C_WORKERS,
     STAGE_SAMPLE_BASE,
@@ -57,15 +57,15 @@ def process_single_chapter_c(
 
     raw_resp = ollama_chat(prompt, 0.3, "C")
     res = safe_parse_json(raw_resp)
-    if not res:
+    if not isinstance(res, dict):
         if raw_resp.count("{") > raw_resp.count("}"):
             res = safe_parse_json(raw_resp + "}")
-        if not res:
+        if not isinstance(res, dict):
             raise Exception("阶段C JSON解析失败")
 
-    res.setdefault("author_fingerprint", {})
-    res.setdefault("sensory_mappings", [])
-    res.setdefault("classic_excerpts", [])
+    # classic_excerpts / sensory_mappings 只保留字典项，丢弃 LLM 偶发的字符串数组
+    res["sensory_mappings"] = as_dict_list(res.get("sensory_mappings"))
+    res["classic_excerpts"] = as_dict_list(res.get("classic_excerpts"))
 
     # 清洗 author_fingerprint，过滤非字符串项
     fp = res.get("author_fingerprint", {})
@@ -159,10 +159,18 @@ class StageC(BaseStage):
 
         def clean_list(fp, key):
             val = fp.get(key, [])
-            return ",".join([w for w in val if w and w not in blacklist])
+            if not isinstance(val, (list, tuple)):
+                return ""
+            return ",".join(
+                [str(w) for w in val if w and str(w) not in blacklist]
+            )
 
         for res in results:
+            if not isinstance(res, dict):
+                continue
             fp = res.get("author_fingerprint", {})
+            if not isinstance(fp, dict):
+                fp = {}
             fp_id = generate_id(res["book_name"], res["chapter_id"], "fingerprint")
 
             cursor.execute(
@@ -182,7 +190,7 @@ class StageC(BaseStage):
             stats["fingerprints_db"] += 1
 
             # 感官映射入库
-            for sm in res.get("sensory_mappings", []):
+            for sm in as_dict_list(res.get("sensory_mappings")):
                 sm_id = generate_id(
                     res["book_name"], res["chapter_id"], sm.get("emotion", "")
                 )
@@ -203,7 +211,9 @@ class StageC(BaseStage):
         # ChromaDB: 感官映射
         sen_ids, sen_docs, sen_metas = [], [], []
         for res in results:
-            for sm in res.get("sensory_mappings", []):
+            if not isinstance(res, dict):
+                continue
+            for sm in as_dict_list(res.get("sensory_mappings")):
                 sid = generate_id(
                     res["book_name"], res["chapter_id"], sm.get("emotion", "")
                 )
@@ -227,8 +237,12 @@ class StageC(BaseStage):
         # GBK 误读为 UTF-8 的典型乱码特征
         _garbled_re = re.compile(r"(?:[\x80-\xff]{3,}|[\xc0-\xff]{2,})")
         for res in results:
-            for exc in res.get("classic_excerpts", []):
+            if not isinstance(res, dict):
+                continue
+            for exc in as_dict_list(res.get("classic_excerpts")):
                 excerpt_text = exc.get("excerpt_text", "")
+                if not isinstance(excerpt_text, str):
+                    excerpt_text = str(excerpt_text) if excerpt_text else ""
                 if not excerpt_text:
                     continue
                 # 乱码拦截：跳过包含典型乱码特征的摘录
@@ -241,7 +255,7 @@ class StageC(BaseStage):
                     res["book_name"], res["chapter_id"], exc.get("style_tag", "")
                 )
                 exc_ids.append(eid)
-                exc_docs.append(exc["excerpt_text"])
+                exc_docs.append(excerpt_text)
                 exc_metas.append(
                     {
                         "book_name": res["book_name"],

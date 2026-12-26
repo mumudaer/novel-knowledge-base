@@ -12,7 +12,12 @@ from collections import defaultdict
 from typing import List, Dict, Any
 from stages.base import BaseStage
 from core.ollama_client import ollama_chat, safe_parse_json
-from core.utils import compress_state_to_text, find_quote_position_fast, generate_id
+from core.utils import (
+    as_dict_list,
+    compress_state_to_text,
+    find_quote_position_fast,
+    generate_id,
+)
 from config.settings import (
     STAGE_B_WORKERS,
     STAGE_SAMPLE_BASE,
@@ -47,17 +52,23 @@ def process_single_chapter_b(
 
     raw_resp = ollama_chat(prompt, 0.2, "B")
     res = safe_parse_json(raw_resp)
-    if not res:
+    if not isinstance(res, dict):
         raise Exception("JSON解析失败，safe_parse_json 无法修复")
 
-    res.setdefault("narrative_skills", [])
+    res["narrative_skills"] = as_dict_list(res.get("narrative_skills"))
     res.setdefault("scene_type", "未知")
-    res.setdefault(
-        "climax_point", {"has_climax_point": False, "quote": "", "buildup_method": ""}
-    )
-    res.setdefault(
-        "style_feature", {"tone": "无", "sentence_rhythm": "", "vocabulary_level": ""}
-    )
+    if not isinstance(res.get("climax_point"), dict):
+        res["climax_point"] = {
+            "has_climax_point": False,
+            "quote": "",
+            "buildup_method": "",
+        }
+    if not isinstance(res.get("style_feature"), dict):
+        res["style_feature"] = {
+            "tone": "无",
+            "sentence_rhythm": "",
+            "vocabulary_level": "",
+        }
     res["_raw_text"] = text  # 临时字段，缓存前剥离
 
     if res["climax_point"].get("has_climax_point") and res["climax_point"].get("quote"):
@@ -181,9 +192,12 @@ class StageB(BaseStage):
 
         merge_map = defaultdict(list)
         for item in results:
-            raw_id = item.get("chapter_id", "")
+            if not isinstance(item, dict):
+                continue
+            raw_id = str(item.get("chapter_id", "") or "")
             pure_id = clean_chapter_id(raw_id)
             item["chapter_id"] = pure_id
+            item["narrative_skills"] = as_dict_list(item.get("narrative_skills"))
             merge_map[pure_id].append(item)
 
         merged = []
@@ -197,8 +211,8 @@ class StageB(BaseStage):
             all_skills = []
             seen_skill_names = set()
             for sl in slices:
-                for skill in sl.get("narrative_skills", []):
-                    sname = skill.get("skill_name", "")
+                for skill in as_dict_list(sl.get("narrative_skills")):
+                    sname = str(skill.get("skill_name", "") or "")
                     if sname and sname not in seen_skill_names:
                         all_skills.append(skill)
                         seen_skill_names.add(sname)
@@ -219,7 +233,9 @@ class StageB(BaseStage):
         skill_collection = self.chroma.get_collection("novel_skills")
 
         for res in results:
-            for skill in res.get("narrative_skills", []):
+            if not isinstance(res, dict):
+                continue
+            for skill in as_dict_list(res.get("narrative_skills")):
                 skill_id = generate_id(
                     res["book_name"], res["chapter_id"], skill.get("skill_name", "")
                 )
@@ -244,7 +260,9 @@ class StageB(BaseStage):
         if results:
             s_ids, s_docs, s_metas = [], [], []
             for res in results:
-                for skill in res.get("narrative_skills", []):
+                if not isinstance(res, dict):
+                    continue
+                for skill in as_dict_list(res.get("narrative_skills")):
                     sid = generate_id(
                         res["book_name"], res["chapter_id"], skill.get("skill_name", "")
                     )

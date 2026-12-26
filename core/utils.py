@@ -575,6 +575,21 @@ def save_manifest(data: Dict):
     save_state_atomic(MANIFEST_FILE, data)
 
 
+# ===================== LLM 输出防御工具 =====================
+
+def as_dict_list(value) -> List[Dict[str, Any]]:
+    """把 LLM 返回的“对象数组”归一化为 List[Dict]。
+
+    qwen 系列模型偶尔会把数组字段输出成字符串数组、嵌套数组或单个对象，
+    后续直接 .get() 会抛 AttributeError 并导致整个 Stage 入库失败。
+    """
+    if isinstance(value, dict):
+        return [value]
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
 # ===================== 哈希工具 =====================
 
 def generate_id(*parts: str) -> str:
