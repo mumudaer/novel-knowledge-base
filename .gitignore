@@ -5,3 +5,14 @@ novel_kb/
 novel-wait/
 venv
 reasonix.toml
+
+# Python 字节码与构建缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# 系统/测试产物
+.DS_Store
+.coverage
+htmlcov/
