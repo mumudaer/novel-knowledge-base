@@ -294,7 +294,11 @@ class OllamaClient:
                                 continue
                     result = "".join(full_content)
                     if not result.strip():
-                        logger.warning(f"[Stage {stage}] Ollama 返回空内容，可能模型不兼容")
+                        logger.warning(f"[Stage {stage}] Ollama 返回空内容 (尝试 {attempt + 1}/{max_retries})")
+                        if attempt < max_retries - 1:
+                            time.sleep(2 ** attempt)
+                            continue
+                        return ""
                     return result
 
             except requests.exceptions.Timeout:
@@ -311,7 +315,9 @@ class OllamaClient:
 
             except Exception as e:
                 logger.error(f"\u2764 未知错误: {e}")
-                return ""
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)
+                continue
 
         logger.error(f"❌ 达到最大重试次数，返回空响应")
         return ""

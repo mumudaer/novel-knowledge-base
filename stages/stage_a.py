@@ -169,6 +169,17 @@ class StageA(BaseStage):
                 )
                 result_chap["summary"] = data.get("chapter_summary", "")
                 if len(result_chap["summary"]) < 50:
+                    # 重试一次：强制要求完整摘要
+                    retry_prompt = prompt + "\n\n【要求】上一轮摘要过短，请重新输出完整的300-500字剧情摘要，不要省略。"
+                    try:
+                        resp2 = ollama_chat(retry_prompt, 0.1, "A")
+                        data2 = safe_parse_json(resp2)
+                        if data2 and len(data2.get("chapter_summary", "")) >= 50:
+                            data = data2
+                            result_chap["summary"] = data2.get("chapter_summary", "")
+                    except Exception:
+                        pass
+                if len(result_chap["summary"]) < 50:
                     logger.warning(
                         f"⚠️ 章节 {chap.get('id', 'unknown')} 摘要过短 ({len(result_chap['summary'])}字)，"
                         f"下游 Stage 分析质量将受影响"

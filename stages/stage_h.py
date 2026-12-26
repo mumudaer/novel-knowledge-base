@@ -53,9 +53,8 @@ class StageH(BaseStage):
             return result
 
         # 构建全书摘要文本（超过阈值时均匀采样，确保开头/中间/结尾都有覆盖）
-        max_summary_chars = (
-            4000  # num_ctx=14336, num_predict=4096, safe≈6493, 模板~2000, 留4000给摘要
-        )
+        # 动态预算：safe=9740tok=6493chars - 模板~1300 - 卷大纲预留
+        max_summary_chars = 3500
         summary_lines = [
             f"{ch.get('id', '未知章节')}: {ch.get('summary', '无摘要')}"
             for ch in stage_a_res
@@ -89,6 +88,9 @@ class StageH(BaseStage):
             sampled_indices = sorted(set(head_indices + mid_indices + tail_indices))
             sampled_lines = [summary_lines[i] for i in sampled_indices]
             summaries_text = "\n".join(sampled_lines)
+            # 硬上限保证
+            if len(summaries_text) > max_summary_chars:
+                summaries_text = summaries_text[:max_summary_chars] + "\n...(截断)"
             logger.info(
                 f"[阶段H] 全书摘要超过 {max_summary_chars} 字符，"
                 f"从 {total} 章中均匀采样 {len(sampled_indices)} 章"
@@ -101,6 +103,8 @@ class StageH(BaseStage):
             volumes_text += f"主题: {m.get('theme', '')}\n"
             volumes_text += f"冲突: {m.get('conflict', '')}\n"
             volumes_text += f"弧光: {m.get('arc', '')}\n"
+        if len(volumes_text) > 1500:
+            volumes_text = volumes_text[:1500] + "\n...(截断)"
 
         # 分三组顺序调用，前一组结果作为上下文传递给后续组
         logger.info("📊 [阶段H] 开始分组提取（结构组/技法组/类型组）...")

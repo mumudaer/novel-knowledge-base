@@ -93,7 +93,7 @@ class StageE(BaseStage):
                 f"{ch.get('id', '未知章节')}: {ch.get('summary', '无摘要')}"
                 for ch in vol_chapters
             ])
-            if len(summaries_text) > 6000:
+            if len(summaries_text) > 4500:
                 lines = summaries_text.split('\n')
                 if len(lines) > 20:
                     head_n = max(3, len(lines) // 4)
@@ -108,8 +108,11 @@ class StageE(BaseStage):
                             kept.append(lines[i])
                     kept.extend(lines[-tail_n:])
                     summaries_text = '\n'.join(kept)
+                    # 硬上限：无论采样结果多少，必须 ≤ 3800 字（safe budget 内）
+                    if len(summaries_text) > 3800:
+                        summaries_text = summaries_text[:3800] + "\n...(截断)"
                 else:
-                    summaries_text = summaries_text[:6000] + "\n...(截断)"
+                    summaries_text = summaries_text[:3800] + "\n...(截断)"
 
             # 卷大纲 Prompt
             prompt_e = f"""你是资深文学主编。根据《{self.book_name}》({self.category})第{start_chap}-{end_chap}章摘要，提炼宏观大纲，并盘点本卷【全阵营人物状态变更】与【伏笔/意象悬念】。
