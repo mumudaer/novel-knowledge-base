@@ -11,7 +11,43 @@ from core.utils import generate_id
 
 logger = logging.getLogger(__name__)
 
-_DIALOGUE_RE = re.compile(r'[""\u201c\u201d「『\u0022\u2018\u2019](.*?)[""\u201d\u201c」』\u0022\u2019\u2018]', re.DOTALL)
+# 成对匹配各类引号（不再把开引号/闭引号混在同一字符类里，也不跨行 DOTALL 吞段）
+_DIALOGUE_RE = re.compile(
+    r"“([^”]*)”|「([^」]*)」|『([^』]*)』|‘([^’]*)’|\"([^\"]*)\""
+)
+_WHITESPACE_RE = re.compile(r"\s+")
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?…\n]+")
+_PUNCT_STRIP_RE = re.compile(r"[，,；;：:、“”\"'‘’「」『』（）()—\-·.]+")
+# 仅用于识别“某某说/道/问/答”这类对白提示语短句
+_DIALOGUE_TAG_END_RE = re.compile(r"(说|道|问|答|喊|叫|笑|应|叹|想|吼|嘀咕|低语)$")
+
+
+def _strip_whitespace(text: str) -> str:
+    return _WHITESPACE_RE.sub("", text or "")
+
+
+def _extract_dialogue_chars(text: str) -> int:
+    """统计对话引号内的非空白字符数。"""
+    total = 0
+    for groups in _DIALOGUE_RE.findall(text or ""):
+        content = next((g for g in groups if g), "")
+        total += len(_strip_whitespace(content))
+    return total
+
+
+def _count_description_chars(text: str) -> int:
+    """估算“描写/叙述”字符数：去掉对话引号内容与短对白提示语后的正文。"""
+    narrative = _DIALOGUE_RE.sub("", text or "")
+    count = 0
+    for sentence in _SENTENCE_SPLIT_RE.split(narrative):
+        cleaned = _PUNCT_STRIP_RE.sub("", _strip_whitespace(sentence))
+        if len(cleaned) < 4:
+            continue
+        # 短句且以“说/道/问/答…”结尾的视为对白提示语，不计入描写
+        if len(cleaned) <= 12 and _DIALOGUE_TAG_END_RE.search(cleaned):
+            continue
+        count += len(cleaned)
+    return count
 
 
 class StageI(BaseStage):
@@ -46,19 +82,20 @@ class StageI(BaseStage):
         all_paragraph_lengths = []
 
         for chap in chapters:
-            text = chap.get("text", "")
-            chapter_word_counts.append(len(text))
-            total_text_chars += len(text)
+            text = chap.get("text", "") or ""
+            plain_text = _strip_whitespace(text)
+            chapter_word_counts.append(len(plain_text))
+            total_text_chars += len(plain_text)
 
-            # 统计对话字数（引号内的内容：中文""「」『』+ ASCII "" + 单引号''）
-            dialogue_matches = _DIALOGUE_RE.findall(text)
-            dialogue_chars = sum(len(m) for m in dialogue_matches)
+            # 统计对话字数（成对引号内的内容：中文“”「」『』‘’ + ASCII ""）
+            dialogue_chars = _extract_dialogue_chars(text)
             total_dialogue_chars += dialogue_chars
+            total_description_chars += _count_description_chars(text)
 
-            # 统计段落长度
+            # 统计段落长度（不计空白/换行）
             paragraphs = [p.strip() for p in text.split('\n') if p.strip()]
             for para in paragraphs:
-                all_paragraph_lengths.append(len(para))
+                all_paragraph_lengths.append(len(_strip_whitespace(para)))
 
         # 计算字数统计
         total_words = sum(chapter_word_counts)
@@ -70,8 +107,12 @@ class StageI(BaseStage):
         # 计算对话占比
         dialogue_ratio = round(total_dialogue_chars / total_text_chars, 4) if total_text_chars > 0 else 0.0
 
-        # 计算描写占比（非对话部分，简化为 1 - 对话占比）
-        description_ratio = round(1.0 - dialogue_ratio, 4)
+        # 计算描写占比（去掉对话与短对白提示语后的描写/叙述正文占比，而非简单 1 - 对话占比）
+        description_ratio = (
+            round(min(total_description_chars / total_text_chars, 1.0), 4)
+            if total_text_chars > 0
+            else 0.0
+        )
 
         # 计算段落长度分布
         avg_paragraph_length = round(statistics.mean(all_paragraph_lengths), 2) if all_paragraph_lengths else 0.0

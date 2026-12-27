@@ -29,6 +29,56 @@ logger = logging.getLogger(__name__)
 _truncation_count = 0
 _truncation_lock = threading.Lock()
 
+# JSON 模板起始定位：优先匹配 "输出JSON：{" / "JSON 格式：\n{" 等显式提示
+_JSON_CUE_RE = re.compile(r"(?:JSON|json)\s*(?:格式)?\s*[：:]\s*(\{)")
+# 兜底：顶格换行的 '{' 或 '{' + 换行 + 引号键
+_JSON_KEY_START_RE = re.compile(r"\{\s*\n\s*\"")
+
+
+def estimate_tokens(text: str) -> float:
+    """粗略估算 token 数：中文字符 ≈ 1.5 token，ASCII ≈ 0.25 token"""
+    return sum(1.5 if ord(ch) > 127 else 0.25 for ch in text)
+
+
+def _find_json_template_start(prompt: str, start: int) -> int:
+    """定位 prompt[start:] 中顶层 JSON 模板的起始 '{' 下标，找不到返回 -1。
+
+    修复旧实现 `rfind("{")` 命中嵌套对象导致 system/user 分割错位的问题。
+    """
+    last_cue = None
+    for match in _JSON_CUE_RE.finditer(prompt, start):
+        last_cue = match
+    if last_cue is not None:
+        return last_cue.start(1)
+
+    # Stage D/F 风格：模板以顶格换行的 '{' 开头
+    nl = prompt.rfind("\n{")
+    if nl != -1 and nl + 1 >= start:
+        return nl + 1
+
+    # 兜底：首个 "{ 换行 引号键" 结构
+    found = _JSON_KEY_START_RE.search(prompt, start)
+    if found:
+        return found.start()
+    return -1
+
+
+def split_system_and_user(prompt: str, text_marker: str = "【正文】"):
+    """把带正文标记的 prompt 拆成 (system, user)。
+
+    未找到正文标记或 JSON 模板时返回 (None, 原 prompt)。
+    """
+    if text_marker not in prompt:
+        return None, prompt
+    marker_pos = prompt.find(text_marker)
+    text_pos = marker_pos + len(text_marker)
+    json_start = _find_json_template_start(prompt, text_pos)
+    if json_start == -1 or json_start <= marker_pos:
+        return None, prompt
+    system = prompt[:text_pos] + prompt[json_start:]
+    user_text = prompt[text_pos:json_start].replace("{", "｛").replace("}", "｝")
+    return system, user_text
+
 
 def get_truncation_count() -> int:
     """获取截断发生次数（0 = 零正文损失）"""
@@ -189,45 +239,31 @@ class OllamaClient:
         # System prompt 自动分离 + 防注入
         text_marker = "【正文】"
         if system is None and text_marker in prompt:
-            json_start = prompt.rfind("\n{")
-            if json_start == -1:
-                json_start = prompt.rfind("{")
-            if json_start > prompt.find(text_marker):
-                text_pos = prompt.find(text_marker) + len(text_marker)
-                # system: 指令 + JSON Schema + 规则 (novel text 之前和之后的部分)
-                system = prompt[:text_pos] + prompt[json_start:]
-                # user: 小说正文 (sanitize { } → 全角)
-                user_text = prompt[text_pos:json_start]
-                prompt = user_text.replace('{', '｛').replace('}', '｝')
+            # 分离指令/模板到 system，小说正文留在 user（花括号转全角防注入）
+            system, prompt = split_system_and_user(prompt, text_marker)
         elif text_marker in prompt:
             # explicit system provided, still sanitize novel text
-            json_start = prompt.rfind("\n{")
-            if json_start == -1:
-                json_start = prompt.rfind("{")
-            if json_start > prompt.find(text_marker):
-                text_pos = prompt.find(text_marker) + len(text_marker)
-                head = prompt[:text_pos]
-                body = prompt[text_pos:json_start].replace('{', '｛').replace('}', '｝')
-                tail = prompt[json_start:]
-                prompt = head + body + tail
+            marker_pos = prompt.find(text_marker)
+            text_pos = marker_pos + len(text_marker)
+            json_start = _find_json_template_start(prompt, text_pos)
+            if json_start > marker_pos:
+                body = prompt[text_pos:json_start].replace("{", "｛").replace("}", "｝")
+                prompt = prompt[:text_pos] + body + prompt[json_start:]
 
         # Prompt 长度检查：防止 Ollama 静默截断导致指令丢失
-        # 粗略估算 token 数：中文字符 ≈ 1.5 token，ASCII ≈ 0.25 token
+        # 估算 token 数需同时计入 system 消息，避免总上下文超限被 Ollama 静默截断
         safe_token_limit = num_ctx - num_predict - 500  # 预留 500 token 缓冲
-        estimated_tokens = sum(
-            1.5 if ord(ch) > 127 else 0.25 for ch in prompt
-        )
+        system_tokens = estimate_tokens(system) if system else 0.0
+        estimated_tokens = estimate_tokens(prompt) + system_tokens
         if estimated_tokens > safe_token_limit:
             # 保留头部（指令）和尾部（JSON Schema），切除中间正文
-            # 找到 JSON schema 起始位置（最后一个 { 块）
-            json_start = prompt.rfind('\n{')
-            if json_start == -1:
-                json_start = prompt.rfind('{')
+            # 找到 JSON schema 起始位置（优先显式模板起点，避免误命中嵌套对象）
+            json_start = _find_json_template_start(prompt, 0)
             if json_start > 0:
                 head = prompt[:json_start]
                 tail = prompt[json_start:]
-                tail_tokens = sum(1.5 if ord(ch) > 127 else 0.25 for ch in tail)
-                head_budget_tokens = safe_token_limit - tail_tokens
+                tail_tokens = estimate_tokens(tail)
+                head_budget_tokens = safe_token_limit - tail_tokens - system_tokens
                 head_budget_chars = int(head_budget_tokens / 1.5)  # 与估算一致，按 1.5 token/字
                 if head_budget_chars < 200:
                     head_budget_chars = 200  # 至少保留 200 字指令
@@ -240,8 +276,9 @@ class OllamaClient:
                         break
                 prompt = head[:trunc_pos] + "\n...(正文已截断)..." + tail
             else:
-                # 无 JSON schema，从尾部截断
-                max_chars = int(safe_token_limit / 1.5)
+                # 无 JSON schema（或模板已在 system 中），按剩余预算截断正文
+                prompt_budget_tokens = max(safe_token_limit - system_tokens, 200)
+                max_chars = max(int(prompt_budget_tokens / 1.5), 100)
                 prompt = prompt[:max_chars] + f"\n...(内容已截断，原始长度: {len(prompt)}字)"
             logger.error(
                 f"⚠️ [Stage {stage}] Prompt 过长（估算 {int(estimated_tokens)} token，"

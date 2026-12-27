@@ -7,6 +7,7 @@ from fastapi import APIRouter, Query
 from core.db import get_db_manager
 from core.chroma_client import get_chroma_manager
 from core.search_utils import hybrid_search
+from core.utils import query_to_dicts
 
 router = APIRouter()
 
@@ -32,21 +33,18 @@ def get_subplots(
     """查询支线剧情"""
     db = get_db_manager()
     cursor = db.connect().cursor()
-    cursor.execute(
-        "SELECT * FROM plot_lines WHERE book_name = ? LIMIT ? OFFSET ? AND line_type = 'subplot' LIMIT ? OFFSET ?",
+    results = query_to_dicts(
+        cursor,
+        "SELECT * FROM plot_lines WHERE book_name = ? AND line_type = 'subplot' "
+        "ORDER BY id LIMIT ? OFFSET ?",
         (book_name, limit, offset),
     )
-    rows = cursor.fetchall()
 
-    columns = ["id", "book_name", "line_type", "theme", "chapter_distribution", "milestones_json"]
-    results = []
-    for row in rows:
-        item = dict(zip(columns, row))
+    for item in results:
         try:
-            item["milestones"] = json.loads(item.get("milestones_json", "[]"))
+            item["milestones"] = json.loads(item.get("milestones_json") or "[]")
         except Exception:
             item["milestones"] = []
-        results.append(item)
 
     return {"success": True, "data": results, "total": len(results)}
 
@@ -72,19 +70,17 @@ def get_foreshadowing(
     db = get_db_manager()
     cursor = db.connect().cursor()
 
-    query = "SELECT * FROM plot_foreshadowing WHERE book_name = ? LIMIT ? OFFSET ?"
+    query = "SELECT * FROM plot_foreshadowing WHERE book_name = ?"
     params = [book_name]
 
     if status:
         query += " AND status = ?"
         params.append(status)
 
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
+    query += " ORDER BY id LIMIT ? OFFSET ?"
+    params.extend([limit, offset])
 
-    columns = ["id", "book_name", "hook_name", "planted_chapter",
-               "planned_payoff", "status", "resolved_chapter"]
-    results = [dict(zip(columns, row)) for row in rows]
+    results = query_to_dicts(cursor, query, tuple(params))
 
     return {"success": True, "data": results, "total": len(results)}
 
@@ -104,30 +100,25 @@ def get_chapter_functions(
     db = get_db_manager()
     cursor = db.connect().cursor()
 
-    query = "SELECT * FROM chapter_functions WHERE book_name = ? LIMIT ? OFFSET ?"
+    query = "SELECT * FROM chapter_functions WHERE book_name = ?"
     params = [book_name]
 
     if function_type:
         query += " AND function_type = ?"
         params.append(function_type)
 
-    query += f" LIMIT {limit}"
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
+    query += " ORDER BY chapter_id LIMIT ?"
+    params.append(limit)
 
-    columns = ["id", "book_name", "chapter_id", "function_type",
-               "structure_pattern_json", "hook_type", "hook_content",
-]
+    results = query_to_dicts(cursor, query, tuple(params))
 
-    results = []
-    for row in rows:
-        item = dict(zip(columns, row))
+    for item in results:
         try:
-            item["structure_pattern"] = json.loads(item.get("structure_pattern_json", "{}"))
+            item["structure_pattern"] = json.loads(
+                item.get("structure_pattern_json") or "{}"
+            )
         except Exception:
             item["structure_pattern"] = {}
-
-        results.append(item)
 
     return {"success": True, "data": results, "total": len(results)}
 
@@ -141,23 +132,17 @@ def get_volume_outlines(
     """查询卷大纲"""
     db = get_db_manager()
     cursor = db.connect().cursor()
-    cursor.execute(
+    results = query_to_dicts(
+        cursor,
         "SELECT * FROM macro_outlines WHERE book_name = ? ORDER BY volume_index LIMIT ? OFFSET ?",
         (book_name, limit, offset),
     )
-    rows = cursor.fetchall()
 
-    columns = ["id", "book_name", "category", "volume_index", "chapter_range",
-               "theme", "conflict", "beats_json", "arc"]
-
-    results = []
-    for row in rows:
-        item = dict(zip(columns, row))
+    for item in results:
         try:
-            item["beats"] = json.loads(item.get("beats_json", "[]"))
+            item["beats"] = json.loads(item.get("beats_json") or "[]")
         except Exception:
             item["beats"] = []
-        results.append(item)
 
     return {"success": True, "data": results, "total": len(results)}
 
@@ -198,14 +183,11 @@ def get_emotion_transitions(
     """查询情感转变铺垫模式"""
     db = get_db_manager()
     cursor = db.connect().cursor()
-    cursor.execute(
-        "SELECT * FROM emotion_transition_patterns WHERE book_name = ? LIMIT ? OFFSET ?",
+    results = query_to_dicts(
+        cursor,
+        "SELECT * FROM emotion_transition_patterns WHERE book_name = ? ORDER BY id LIMIT ? OFFSET ?",
         (book_name, limit, offset),
     )
-    rows = cursor.fetchall()
-
-    columns = ["id", "book_name", "transition_type", "foreshadowing_method"]
-    results = [dict(zip(columns, row)) for row in rows]
 
     return {"success": True, "data": results, "total": len(results)}
 

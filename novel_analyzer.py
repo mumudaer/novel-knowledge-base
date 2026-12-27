@@ -13,6 +13,7 @@ import os
 import sys
 import glob
 import re
+import hashlib
 import logging
 import argparse
 import threading
@@ -39,19 +40,22 @@ from core.utils import (
     get_window_file,
 )
 
-# 配置日志
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(
-            os.path.join(BASE_DIR, "novel_analyzer.log"),
-            encoding="utf-8",
-        ),
-    ],
-)
 logger = logging.getLogger(__name__)
+
+
+def _setup_logging():
+    """仅在脚本实际运行时写 novel_analyzer.log，避免被 import 时产生副作用。"""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler(
+                os.path.join(BASE_DIR, "novel_analyzer.log"),
+                encoding="utf-8",
+            ),
+        ],
+    )
 
 
 # ===================== Layer 定义 =====================
@@ -302,20 +306,37 @@ def run_layer_1(book_name: str, category: str, chapters: List[Dict], manifest: D
         # 从缓存恢复结果
         stage_a = StageA(book_name, category)
         cache = stage_a.load_cache()
-        if cache and cache.get("stage") == "A":
-            cached_data = cache.get("data", [])
+        cached_data = (cache or {}).get("data", []) or []
+        cache_valid = (
+            cache is not None
+            and cache.get("stage") == "A"
+            and len(cached_data) == len(chapters)
+            and all(
+                cached_data[i].get("id") == chapters[i].get("id")
+                and (
+                    not cached_data[i].get("text_hash")
+                    or cached_data[i]["text_hash"]
+                    == hashlib.md5(
+                        chapters[i].get("text", "")[:200].encode()
+                    ).hexdigest()
+                )
+                for i in range(len(cached_data))
+            )
+        )
+        if cache_valid:
             for i, item in enumerate(cached_data):
-                if i < len(chapters):
-                    chapters[i]["summary"] = item.get("summary", "")
-                    chapters[i]["character_state"] = item.get("character_state", {})
-                    chapters[i]["information_flow"] = item.get("information_flow", {})
-                    chapters[i]["emotion_arc"] = item.get("emotion_arc", "")
-                    chapters[i]["time_progression"] = item.get("time_progression", "")
+                chapters[i]["summary"] = item.get("summary", "")
+                chapters[i]["character_state"] = item.get("character_state", {})
+                chapters[i]["key_events"] = item.get("key_events", [])
+                chapters[i]["scene_transitions"] = item.get("scene_transitions", {})
+                chapters[i]["information_flow"] = item.get("information_flow", {})
+                chapters[i]["emotion_arc"] = item.get("emotion_arc", "")
+                chapters[i]["time_progression"] = item.get("time_progression", "")
             inferred_cat = cache.get("inferred_category", category)
             protagonist_names = set(cache.get("protagonist_names", []))
             return chapters, inferred_cat, protagonist_names
-        # 缓存不存在则需要重新跑
-        print(f"  [Layer 1] 缓存不存在，重新执行 Stage A")
+        # 缓存不存在或与当前章节不一致（id/数量/text_hash），需要重新跑
+        print(f"  [Layer 1] 缓存不存在或与当前章节不一致，重新执行 Stage A")
 
     print(f"  [Layer 1] 执行 Stage A（剧情摘要与人物状态追踪）...")
     stage_a = StageA(book_name, category)
@@ -323,8 +344,10 @@ def run_layer_1(book_name: str, category: str, chapters: List[Dict], manifest: D
     stats_a = stage_a.insert((stage_a_res, inferred_cat, protagonist_names))
     logger.info(f"Stage A 入库完成: {stats_a}")
 
-    # 质量自检
-    stage_a.run_quality_check(stage_a_res)
+    # 质量自检（存在 critical 问题时阻断 Stage 完成）
+    if not stage_a.run_quality_check(stage_a_res):
+        mark_stage_failed(manifest, book_name, "A", "quality_check_failed")
+        raise RuntimeError("Stage A 质量自检未通过（存在 critical 问题），已中止后续 Stage")
 
     mark_stage_complete(manifest, book_name, "A")
     return stage_a_res, inferred_cat, protagonist_names
@@ -345,24 +368,28 @@ def run_layer_2(
 
     tasks = {}
 
-    # Stage I 不依赖 stage_a_res，直接用原始 chapters
+    # Stage I 不依赖摘要，只需章节 ID + 原文
+    raw_chapters = [
+        {"id": c.get("id", ""), "text": c.get("text", "")}
+        for c in stage_a_res
+    ]
     if not is_stage_complete(manifest, book_name, "I"):
-        tasks["I"] = ("stage_i_raw", StageI(book_name, category))
+        tasks["I"] = (raw_chapters, StageI(book_name, category))
 
     if not is_stage_complete(manifest, book_name, "B"):
-        tasks["B"] = ("stage_a_res", StageB(book_name, category))
+        tasks["B"] = (stage_a_res, StageB(book_name, category))
     if not is_stage_complete(manifest, book_name, "C"):
-        tasks["C"] = ("stage_a_res", StageC(book_name, category))
+        tasks["C"] = (stage_a_res, StageC(book_name, category))
     if not is_stage_complete(manifest, book_name, "D"):
-        tasks["D"] = ("stage_a_res", StageD(book_name, category, author))
+        tasks["D"] = (stage_a_res, StageD(book_name, category, author))
 
     if not tasks:
         print(f"  [Layer 2] 所有 Stage 已完成，跳过")
         return
 
     def run_stage(stage_key, stage_obj, input_data):
-        """在线程中运行单个 Stage"""
-        return stage_key, stage_obj.run(stage_a_res)
+        """在线程中运行单个 Stage（显式使用各自 input_data，而非一律传 stage_a_res）"""
+        return stage_key, stage_obj.run(input_data)
 
     def _execute_group(group_tasks):
         """执行一组 Stage 并入库"""
@@ -370,8 +397,8 @@ def run_layer_2(
             return
         with ThreadPoolExecutor(max_workers=len(group_tasks)) as executor:
             futures = {}
-            for stage_key, (input_type, stage_obj) in group_tasks.items():
-                future = executor.submit(run_stage, stage_key, stage_obj, input_type)
+            for stage_key, (input_data, stage_obj) in group_tasks.items():
+                future = executor.submit(run_stage, stage_key, stage_obj, input_data)
                 futures[future] = stage_key
 
             for future in as_completed(futures):
@@ -381,8 +408,15 @@ def run_layer_2(
                     stage_obj = group_tasks[key][1]
                     stats = stage_obj.insert(result)
                     logger.info(f"Stage {key} 入库完成: {stats}")
-                    stage_obj.run_quality_check(result)
-                    mark_stage_complete(manifest, book_name, key)
+                    if stage_obj.run_quality_check(result):
+                        mark_stage_complete(manifest, book_name, key)
+                    else:
+                        mark_stage_failed(
+                            manifest, book_name, key, "quality_check_failed"
+                        )
+                        logger.error(
+                            f"Stage {key} 质量自检未通过（critical），不标记完成"
+                        )
                 except Exception as e:
 
                     logger.error(
@@ -481,7 +515,8 @@ def run_layer_3(book_name: str, category: str, stage_a_res: List[Dict], manifest
     def _insert_and_check(stage_key, stage_obj, result):
         stats = stage_obj.insert(result)
         logger.info(f"Stage {stage_key} 入库完成: {stats}")
-        stage_obj.run_quality_check(result)
+        if not stage_obj.run_quality_check(result):
+            raise RuntimeError(f"Stage {stage_key} 质量自检未通过（critical）")
         mark_stage_complete(manifest, book_name, stage_key)
         return stats
 
@@ -819,6 +854,7 @@ def process_single_book(book_info: Dict, manifest: Dict, start_from_layer: int =
 
 def main():
     """主入口函数"""
+    _setup_logging()
     parser = argparse.ArgumentParser(description="小说知识库构建系统（三层弹性架构版）")
     parser.add_argument(
         "--novels-dir",

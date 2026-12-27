@@ -5,7 +5,8 @@ Stage O: 事件因果图谱
 """
 import json
 import logging
-from typing import List, Dict, Any
+import re
+from typing import List, Dict, Any, Optional
 from tqdm import tqdm
 from stages.base import BaseStage
 from core.ollama_client import ollama_chat, safe_parse_json
@@ -167,9 +168,12 @@ class StageO(BaseStage):
                     continue
 
                 for event in data.get("events", []):
-                    if not event.get("event_name"):
+                    if not isinstance(event, dict) or not event.get("event_name"):
                         continue
                     event["book_name"] = self.book_name
+                    event["characters_involved"] = self._normalize_characters(
+                        event.get("characters_involved")
+                    )
                     event["id"] = generate_id(
                         self.book_name,
                         event.get("chapter_id", ""),
@@ -358,13 +362,67 @@ class StageO(BaseStage):
         return all_edges
 
     @staticmethod
-    def _chapter_sort_key(chapter_id: str) -> float:
-        """将章节 ID 转为可排序的数值键"""
-        import re
+    def _normalize_characters(chars: Any) -> List[str]:
+        """把 characters_involved 归一化为字符串列表（LLM 可能返回字符串）。"""
+        if chars is None:
+            return []
+        if isinstance(chars, str):
+            parts = re.split(r"[,，、;；\s]+", chars.strip())
+            return [p for p in parts if p]
+        if isinstance(chars, (list, tuple)):
+            return [str(c).strip() for c in chars if c is not None and str(c).strip()]
+        return [str(chars)]
 
-        match = re.search(r"(\d+)", chapter_id)
+    @staticmethod
+    def _cn_to_int(text: str) -> Optional[int]:
+        """把简单中文数字（如 十、十二、一百零三、两千）转成整数。"""
+        digits = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                  "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+        units = {"十": 10, "百": 100, "千": 1000}
+        total = 0
+        section = 0
+        number = 0
+        seen = False
+        for ch in text:
+            if ch in digits:
+                number = digits[ch]
+                seen = True
+            elif ch in units:
+                unit = units[ch]
+                if number == 0 and unit == 10:
+                    number = 1  # “十” = 10
+                section += number * unit
+                number = 0
+                seen = True
+            elif ch == "万":
+                section += number
+                total += (section or 1) * 10000
+                section = 0
+                number = 0
+                seen = True
+            else:
+                # 遇到非数字字符（如“章”）：结束解析
+                break
+        if not seen:
+            return None
+        return total + section + number
+
+    @staticmethod
+    def _chapter_sort_key(chapter_id: str) -> float:
+        """将章节 ID 转为可排序的数值键（支持阿拉伯数字、全角数字与中文数字）。"""
+        import unicodedata
+
+        if chapter_id is None:
+            return 9999.0
+        text = unicodedata.normalize("NFKC", str(chapter_id))
+        match = re.search(r"(\d+(?:\.\d+)?)", text)
         if match:
             return float(match.group(1))
+        cn_match = re.search(r"[零〇一二两三四五六七八九十百千万]+", text)
+        if cn_match:
+            value = StageO._cn_to_int(cn_match.group(0))
+            if value is not None:
+                return float(value)
         return 9999.0
 
     def insert(self, results: Dict[str, List[Dict]]) -> Dict[str, int]:
@@ -436,11 +494,12 @@ class StageO(BaseStage):
         ids, docs, metas = [], [], []
         for event in events:
             ids.append(event["id"])
+            chars = self._normalize_characters(event.get("characters_involved"))
             docs.append(
                 f"事件:{event['event_name']}\n"
                 f"摘要:{event.get('event_summary', '')}\n"
                 f"类型:{event.get('event_type', '')}\n"
-                f"角色:{','.join(event.get('characters_involved', []))}\n"
+                f"角色:{','.join(chars)}\n"
                 f"重要性:{event.get('significance', '')}"
             )
             metas.append(
@@ -504,31 +563,27 @@ class StageO(BaseStage):
         if not events:
             return
 
-        # 添加事件节点
+        # 添加事件节点（用全局唯一 event id 作为节点键，避免跨书/同名事件被合并）
         for event in events:
-            node_id = f"event:{event['event_name']}"
+            node_id = f"event:{event['id']}"
             self.graph.add_node(
                 node_id,
                 node_type="story_event",
+                event_name=event.get("event_name", ""),
                 book_list=self.book_name,
                 chapter_id=event.get("chapter_id", ""),
                 event_type=event.get("event_type", ""),
                 significance=event.get("significance", ""),
             )
 
-        # 添加因果关系边
-        id_to_name = {e["id"]: e["event_name"] for e in events}
+        # 添加因果关系边（直接使用事件 id 对应节点）
         for edge in edges:
-            source_name = id_to_name.get(
-                edge["source_event_id"], ""
-            )
-            target_name = id_to_name.get(
-                edge["target_event_id"], ""
-            )
-            if source_name and target_name:
+            source_id = edge.get("source_event_id", "")
+            target_id = edge.get("target_event_id", "")
+            if source_id and target_id:
                 self.graph.add_edge(
-                    f"event:{source_name}",
-                    f"event:{target_name}",
+                    f"event:{source_id}",
+                    f"event:{target_id}",
                     relation_type=edge.get("relation_type", ""),
                     book=self.book_name,
                 )

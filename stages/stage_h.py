@@ -134,7 +134,7 @@ class StageH(BaseStage):
                             {"book_name": self.book_name, **p} for p in pl
                         ]
             except Exception as e:
-                logger.warning(f"⚠️ [阶段H] plot_lines提取失败: {{e}}")
+                logger.warning(f"⚠️ [阶段H] plot_lines提取失败: {e}")
             groups_done.add("structure")
             self.save_cache({"groups_done": list(groups_done), "result": result})
             structure_data = {"plot_lines": result.get("plot_lines", [])}
@@ -276,7 +276,8 @@ class StageH(BaseStage):
   "emotion_transition_patterns": [
     {{
       "transition_type": "情感转变类型",
-      "foreshadowing_method": "铺垫方式(50字内)"
+      "foreshadowing_method": "铺垫方式(50字内)",
+      "original_example": "原文示例(可选，无则留空)"
     }}
   ],
   "information_management": [
@@ -448,16 +449,17 @@ class StageH(BaseStage):
             )
             stats["revelation_pacing"] += 1
 
-        # 情感转变铺垫入库
+        # 情感转变铺垫入库（含 original_example 原文示例）
         for et in results.get("emotion_transition_patterns", []):
             et_id = generate_id(et["book_name"], et["transition_type"])
             cursor.execute(
-                "INSERT OR REPLACE INTO emotion_transition_patterns VALUES (?,?,?,?)",
+                "INSERT OR REPLACE INTO emotion_transition_patterns VALUES (?,?,?,?,?)",
                 (
                     et_id,
                     et["book_name"],
                     et["transition_type"],
                     et.get("foreshadowing_method", ""),
+                    et.get("original_example", ""),
                 ),
             )
             stats["emotion_transition_patterns"] += 1

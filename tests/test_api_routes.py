@@ -132,9 +132,10 @@ class TestNoDanglingRouterDecorators(unittest.TestCase):
 class FakeChroma:
     """记录查询调用，按集合返回固定向量命中结果。"""
 
-    def __init__(self, failing=()):
+    def __init__(self, failing=(), empty=()):
         self.calls = []
         self.failing = set(failing)
+        self.empty = set(empty)
 
     def query(self, collection_name, query_texts, n_results=5, where=None):
         self.calls.append(
@@ -142,10 +143,13 @@ class FakeChroma:
                 "collection": collection_name,
                 "query_texts": query_texts,
                 "n_results": n_results,
+                "where": where,
             }
         )
         if collection_name in self.failing:
             raise RuntimeError(f"collection {collection_name} unavailable")
+        if collection_name in self.empty:
+            return {"ids": [[]], "documents": [[]], "metadatas": [[]]}
         return {
             "ids": [[f"{collection_name}-1"]],
             "documents": [[f"来自 {collection_name} 的样本"]],
@@ -176,7 +180,8 @@ class TestSearchComprehensive(_MemoryDBTestCase):
             ("m1", "测试书", "玄幻", 1, "少年成长", "家族冲突", "[]", "从弱到强"),
         )
         self.db.commit()
-        chroma = FakeChroma()
+        # macro_outlines_kb 无命中时，plot 维度按 req.text 关键词回退结构化查询
+        chroma = FakeChroma(empty={"macro_outlines_kb"})
         req = creative.ComprehensiveSearchRequest(
             text="少年在宗门中成长并面对家族冲突",
             dimensions=["world", "character", "style", "plot", "excerpt"],
@@ -194,7 +199,7 @@ class TestSearchComprehensive(_MemoryDBTestCase):
         self.assertEqual(data["world"][0]["text"], "来自 world_settings_kb 的样本")
         self.assertEqual(len(data["style"]), 2)
         self.assertEqual(len(data["excerpt"]), 3)
-        # plot 维度走 macro_outlines，且文本里包含主题/冲突/弧光
+        # plot 维度向量无命中后回退 macro_outlines，且文本里包含主题/冲突/弧光
         self.assertEqual(len(data["plot"]), 1)
         plot_item = data["plot"][0]
         self.assertEqual(plot_item["source"], "macro_outlines")
@@ -213,6 +218,7 @@ class TestSearchComprehensive(_MemoryDBTestCase):
                 [
                     "world_settings_kb",
                     "character_profiles_kb",
+                    "macro_outlines_kb",
                     "dialogue_samples_kb",
                     "description_samples_kb",
                     "dialogue_samples_kb",

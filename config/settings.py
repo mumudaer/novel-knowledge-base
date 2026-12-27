@@ -114,16 +114,12 @@ CHROMA_PATH = os.path.join(BASE_DIR, "chroma_db")
 MANIFEST_FILE = os.path.join(BASE_DIR, "process_manifest.json")
 UNMATCHED_LOG = os.path.join(BASE_DIR, "unmatched_quotes.jsonl")
 
-# ===================== 环境变量配置 =====================
-# 强制设置 Ollama 环境变量
-if os.environ.get("OLLAMA_NUM_PARALLEL") is None:
-    os.environ["OLLAMA_NUM_PARALLEL"] = "2"
-    print("\n" + "=" * 50)
-    print("🚀 已开启 OLLAMA_NUM_PARALLEL = 2，压榨 16G 显存双并发性能！")
-    print("=" * 50 + "\n")
-
-# 限制 PyTorch/Ollama 抢占过多 CPU 线程
-os.environ["OMP_NUM_THREADS"] = "8"
+# ===================== 环境变量说明 =====================
+# 本模块不在 import 时改写进程环境变量或打印内容。
+# 如需限制线程数/并发，请在启动进程前自行设置，例如：
+#   set OMP_NUM_THREADS=8
+#   set OLLAMA_NUM_PARALLEL=2
+# 模型/显存/上下文配置均可用环境变量覆盖（见下方 get_model_config 与 Ollama 配置）。
 
 # ===================== 模型配置映射 =====================
 MODEL_CONFIG = {
@@ -236,5 +232,10 @@ MODEL_CONFIG = {
 
 
 def get_model_config(stage: str) -> dict:
-    """获取指定 Stage 的模型配置"""
-    return MODEL_CONFIG.get(stage, MODEL_CONFIG["A"])
+    """获取指定 Stage 的模型配置；未知 Stage 直接报错，避免静默回退到 A 造成模型错配。"""
+    key = (stage or "").strip().upper()
+    if key not in MODEL_CONFIG:
+        raise KeyError(
+            f"未知的 Stage: {stage!r}（可用: {', '.join(MODEL_CONFIG.keys())}）"
+        )
+    return MODEL_CONFIG[key]

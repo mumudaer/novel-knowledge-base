@@ -1,7 +1,6 @@
 """
 世界观查询接口
 """
-import json
 from typing import Optional
 from fastapi import APIRouter, Query
 from core.db import get_db_manager
@@ -71,7 +70,8 @@ def get_conflicts(
     db = get_db_manager()
     cursor = db.connect().cursor()
     cursor.execute(
-        "SELECT book_name, module, entity FROM world_settings WHERE book_name = ?'",
+        "SELECT book_name, module, entity FROM world_settings "
+        "WHERE book_name = ? ORDER BY module, entity",
         (book_name,),
     )
     rows = cursor.fetchall()

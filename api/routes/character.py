@@ -137,6 +137,7 @@ def get_behavior_marks(
 
     results = hybrid_search(
         table="character_behavior_marks",
+        collection=None,
         columns=columns,
         query=None,
         filters=filters,

@@ -106,8 +106,16 @@ class ChromaManager:
         """
         client = self.connect()
         embedding_fn = self._get_embedding_function()
+        if embedding_fn is None:
+            # 不再静默降级为默认英文 embedding：向量维度/语义空间与 bge-m3 不一致，
+            # 混用会导致查询报维度错误或检索结果失真。
+            raise RuntimeError(
+                "Embedding 模型加载失败，无法初始化 ChromaDB 集合；"
+                "请检查 EMBEDDING_MODEL_NAME / 模型文件后重试"
+            )
 
         if reset:
+            self.collections.clear()
             print(
                 "WARNING: 正在清空并重建所有 ChromaDB 集合（embedding 模型已更换，旧向量数据不兼容）"
             )
@@ -117,44 +125,31 @@ class ChromaManager:
         for collection_name, description in self.COLLECTIONS.items():
             try:
                 if reset:
-                    # 删除旧集合并重建
-                    client.delete_collection(name=collection_name)
+                    # 集合可能尚不存在：删除失败直接忽略，避免重复删除或中断初始化
+                    try:
+                        client.delete_collection(name=collection_name)
+                    except Exception:
+                        pass
 
-                if embedding_fn is not None:
-                    self.collections[collection_name] = client.get_or_create_collection(
-                        name=collection_name,
-                        embedding_function=embedding_fn,
-                    )
-                else:
-                    # 降级：不传 embedding_function，使用 ChromaDB 默认
-                    self.collections[collection_name] = client.get_or_create_collection(
-                        name=collection_name,
-                    )
+                self.collections[collection_name] = client.get_or_create_collection(
+                    name=collection_name,
+                    embedding_function=embedding_fn,
+                )
 
                 logger.debug(f"集合 [{collection_name}] 初始化成功: {description}")
             except Exception as e:
+                # 不再降级为默认 embedding，避免同一库内混用不同向量模型
                 logger.error(f"集合 [{collection_name}] 初始化失败: {e}")
-                # 降级：尝试不带 embedding_function 初始化
-                try:
-                    if reset:
-                        client.delete_collection(name=collection_name)
-                    self.collections[collection_name] = client.get_or_create_collection(
-                        name=collection_name,
-                    )
-                    logger.warning(
-                        f"集合 [{collection_name}] 已降级为默认 embedding 初始化"
-                    )
-                except Exception as fallback_err:
-                    logger.error(
-                        f"集合 [{collection_name}] 降级初始化也失败: {fallback_err}"
-                    )
 
         print(f"ChromaDB 初始化完毕，共 {len(self.collections)} 个集合。")
 
     def get_collection(self, name: str):
-        """获取指定集合"""
+        """获取指定集合（unload 后首次访问会按需重新初始化）"""
         if name not in self.collections:
-            raise ValueError(f"集合 [{name}] 不存在，请先调用 init_collections()")
+            if self.client is not None:
+                self.init_collections()
+            if name not in self.collections:
+                raise ValueError(f"集合 [{name}] 不存在，请先调用 init_collections()")
         return self.collections[name]
 
     def upsert_batch(
@@ -244,7 +239,8 @@ class ChromaManager:
         """
         if self._embedding_fn is not None:
             try:
-                # 先删除引用，再 gc，确保所有内部引用都被清理
+                # 先断开 collection 持有的 embedding_function 引用，再释放模型
+                self.collections.clear()
                 embedding_fn = self._embedding_fn
                 self._embedding_fn = None  # 先置空，断开引用
                 del embedding_fn

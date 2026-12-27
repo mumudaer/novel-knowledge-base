@@ -6,6 +6,7 @@ import os
 import json
 import gc
 import logging
+import traceback
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional, Tuple
 from tqdm import tqdm
@@ -77,14 +78,16 @@ class BaseStage(ABC):
         return None
 
     def save_cache(self, data: Dict, book_name: str = None, chapter_count: int = None):
-        """保存断点缓存，附带元数据用于加载时校验"""
-        if book_name or chapter_count:
-            data["_meta"] = {}
-            if book_name:
-                data["_meta"]["book_name"] = book_name
-            if chapter_count:
-                data["_meta"]["chapter_count"] = chapter_count
-        save_state_atomic(self.cache_file, data)
+        """保存断点缓存，附带元数据用于加载时校验（不修改调用方传入的 dict）"""
+        payload = dict(data) if isinstance(data, dict) else {"data": data}
+        meta = dict(payload.get("_meta") or {})
+        meta.setdefault("book_name", book_name or self.book_name)
+        if book_name:
+            meta["book_name"] = book_name
+        if chapter_count is not None:
+            meta["chapter_count"] = chapter_count
+        payload["_meta"] = meta
+        save_state_atomic(self.cache_file, payload)
 
     def cleanup(self):
         """清理临时资源"""
@@ -95,18 +98,39 @@ class BaseStage(ABC):
                 pass
         gc.collect()
 
-    def run_quality_check(self, results: Any):
+    @staticmethod
+    def quality_blocking_enabled() -> bool:
+        """是否启用“critical 问题阻断 Stage 完成”。默认关闭以保持离线重建行为；
+        设置环境变量 NOVEL_KB_QUALITY_BLOCK=1 后开启。"""
+        return os.environ.get("NOVEL_KB_QUALITY_BLOCK", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    def run_quality_check(self, results: Any) -> bool:
         """
-        运行质量自检并保存结果
-        在每个 Stage 的 insert 完成后调用
+        运行质量自检并保存结果。返回 False 表示存在 critical 问题且启用了阻断
+        （NOVEL_KB_QUALITY_BLOCK=1）；默认仅记录警告/错误，返回 True。
         """
         try:
             checker = get_quality_checker()
             issues = checker.run_check(self.stage_name, self.book_name, results)
             if issues:
                 checker.save_issues(issues)
+                critical_count = sum(1 for i in issues if i.severity == "critical")
+                if critical_count > 0:
+                    self.logger.error(
+                        f"质量自检发现 {critical_count} 个严重问题，共 {len(issues)} 个问题"
+                        f"（Stage {self.stage_name}）"
+                    )
+                    if self.quality_blocking_enabled():
+                        self.logger.error(
+                            f"已启用 NOVEL_KB_QUALITY_BLOCK，Stage {self.stage_name} 不会标记为完成。"
+                        )
+                        return False
                 if checker.should_warn(issues):
-                    critical_count = sum(1 for i in issues if i.severity == "critical")
                     self.logger.warning(
                         f"\u26a0\ufe0f 质量自检警告: 发现 {critical_count} 个严重问题，"
                         f"共 {len(issues)} 个问题。请查看 quality_checks 表了解详情。"
@@ -115,6 +139,7 @@ class BaseStage(ABC):
                 self.logger.info(f"\u2705 质量自检通过: Stage {self.stage_name}")
         except Exception as e:
             self.logger.warning(f"质量自检执行失败（不影响主流程）: {e}")
+        return True
 
     def run_parallel(
         self,
@@ -141,6 +166,35 @@ class BaseStage(ABC):
         fail_list = []
         completed_count = 0
 
+        def _clean_items(items):
+            # 保存前过滤 _ 前缀临时字段
+            return [
+                {k: v for k, v in r.items() if not k.startswith("_")}
+                for r in items
+                if isinstance(r, dict)
+            ]
+
+        def _save_progress():
+            """把已有缓存与新完成项合并后保存，避免中断重跑时覆盖旧进度。"""
+            existing = self.load_cache() or {}
+            existing_data = existing.get("data", []) if isinstance(existing, dict) else []
+            merged = list(existing_data)
+            seen_keys = {
+                (item.get("chapter_id") or item.get("id"))
+                for item in existing_data
+                if isinstance(item, dict) and (item.get("chapter_id") or item.get("id"))
+            }
+            for item in _clean_items(success_list):
+                key = item.get("chapter_id") or item.get("id")
+                if key and key in seen_keys:
+                    continue
+                if key:
+                    seen_keys.add(key)
+                merged.append(item)
+            payload = dict(existing) if isinstance(existing, dict) else {}
+            payload["data"] = merged
+            self.save_cache(payload)
+
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(process_func, item): i for i, item in enumerate(items)}
 
@@ -153,18 +207,18 @@ class BaseStage(ABC):
 
                     # 定期保存和清理
                     if completed_count % save_interval == 0:
-                        # 保存前过滤 _ 前缀临时字段
-                        clean_list = [{k:v for k,v in r.items() if not k.startswith('_')} for r in success_list]
-                        self.save_cache({"data": clean_list})
+                        _save_progress()
                         gc.collect()
 
                 except Exception as e:
                     item_idx = futures[task]
                     fail_list.append((item_idx, str(e)))
+                    self.logger.error(
+                        f"并行任务失败 (index={item_idx}): {e}\n{traceback.format_exc()}"
+                    )
 
-        # 最终保存前过滤 _ 前缀临时字段
-        clean_list = [{k:v for k,v in r.items() if not k.startswith('_')} for r in success_list]
-        self.save_cache({"data": clean_list})
+        # 最终保存（过滤 _ 前缀临时字段并合并已有缓存）
+        _save_progress()
 
         if fail_list:
             self.logger.warning(f"⚠️ {len(fail_list)} 项处理失败: {fail_list[:5]}...")

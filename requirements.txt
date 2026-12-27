@@ -11,5 +11,9 @@ fastapi==0.138.2
 uvicorn==0.49.0
 pydantic==2.13.4
 sentence-transformers==5.6.0
-# 本机为 CUDA 12.8 nightly 构建；换机器时请安装与本机 CUDA 匹配的 torch 版本
+# 测试/HTTP 客户端依赖（FastAPI TestClient 需要）
+httpx==0.28.1
+# 本机为 CUDA 12.8 nightly 构建；该版本不在 PyPI 默认索引，需要 PyTorch nightly 索引：
+#   --index-url https://download.pytorch.org/whl/nightly/cu128
+# 换机器时请安装与本机 CUDA 匹配的稳定版 torch 或其他可用构建
 torch==2.12.0.dev20260408+cu128

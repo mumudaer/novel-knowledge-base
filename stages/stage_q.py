@@ -51,6 +51,7 @@ class QualityChecker:
         "G": 0.15,
         "H": 0.2,
         "I": 0.1,
+        "O": 0.2,
     }
 
     def check_stage_a(self, book_name: str, chapters: List[Dict]) -> List[QualityIssue]:
@@ -120,15 +121,30 @@ class QualityChecker:
         issues = []
 
         if isinstance(results, list):
+            total = 0
+            missing = 0
             for item in results:
+                if not isinstance(item, dict):
+                    continue
+                total += 1
                 skills = item.get("narrative_skills", [])
-                chap_id = item.get("id", "unknown")
+                # Stage B 结果的主键字段是 chapter_id（部分旧结果可能用 id）
+                chap_id = item.get("chapter_id") or item.get("id", "unknown")
                 if not skills:
+                    missing += 1
                     issues.append(QualityIssue(
                         stage="B", book_name=book_name, severity="medium",
                         chapter_id=chap_id,
                         description="该章节未提取到任何写作技法",
                         suggestion="可能是纯叙述章节或技法不明显",
+                    ))
+            if total > 0:
+                fail_rate = missing / total
+                if fail_rate > self.CRITICAL_THRESHOLDS["B"]:
+                    issues.append(QualityIssue(
+                        stage="B", book_name=book_name, severity="critical",
+                        description=f"技法提取失败率过高: {fail_rate:.1%} ({missing}/{total})",
+                        suggestion="建议检查 Ollama 服务状态、Prompt 模板与模型输出格式",
                     ))
 
         return issues
@@ -353,7 +369,27 @@ class QualityChecker:
 
     def check_stage_h(self, book_name: str, results: Any) -> List[QualityIssue]:
         """检查 Stage H（全书宏观分析）质量"""
-        issues = []
+        issues: List[QualityIssue] = []
+        if not isinstance(results, dict):
+            return issues
+
+        checks = [
+            ("plot_lines", "主线支线", "high"),
+            ("revelation_pacing", "信息揭露节奏", "medium"),
+            ("emotion_transition_patterns", "情感转变铺垫", "medium"),
+            ("information_management", "信息管理策略", "medium"),
+            ("climax_buildup_chains", "高潮构建链", "medium"),
+            ("conflict_escalation", "冲突升级阶梯", "medium"),
+        ]
+        for key, label, severity in checks:
+            items = results.get(key) or []
+            if not items:
+                issues.append(QualityIssue(
+                    stage="H", book_name=book_name, severity=severity,
+                    description=f"未提取到{label}（{key}）",
+                    suggestion="建议检查 Stage A 摘要与 Stage E 卷大纲是否完整",
+                ))
+
         return issues
 
     def run_check(self, stage: str, book_name: str, results: Any) -> List[QualityIssue]:

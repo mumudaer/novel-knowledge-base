@@ -30,22 +30,38 @@ from core.chroma_client import get_chroma_manager
 from core.ollama_client import get_ollama_client
 from core.utils import load_manifest, save_manifest
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(
-            os.path.join(BASE_DIR, "advanced_stages.log"),
-            encoding="utf-8",
-        ),
-    ],
-)
 logger = logging.getLogger(__name__)
 
 
-def run_stage_l():
-    """Stage L: 跨书对比分析"""
+def _setup_logging():
+    """仅脚本实际运行时才写 advanced_stages.log，避免被 import 时产生副作用。"""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler(
+                os.path.join(BASE_DIR, "advanced_stages.log"),
+                encoding="utf-8",
+            ),
+        ],
+    )
+
+
+def compute_new_books(manifest, current_books):
+    """计算自上次成功运行以来新增/替换的书名。
+
+    优先使用 manifest 中保存的完整书目集合；旧版 manifest 只有数量时按数量差兼容。
+    """
+    last_books = manifest.get("last_advanced_run_books")
+    if isinstance(last_books, list):
+        return sorted(set(current_books) - set(last_books))
+    last_count = manifest.get("last_advanced_run_book_count", 0)
+    return sorted(current_books) if len(current_books) > last_count else []
+
+
+def run_stage_l(candidate_books=None):
+    """Stage L: 跨书对比分析（candidate_books: 增量模式下优先纳入对比的新书）"""
     from stages.stage_l import StageL
 
     print("\n" + "=" * 50)
@@ -72,7 +88,8 @@ def run_stage_l():
         # 检查该维度是否有足够的对比数据
         data_count = stage.check_dimension_data(dimension)
         if data_count >= 2:  # 至少需要 2 本书才能对比
-            comparison_dimensions.append(dimension)
+            selected = stage._select_books_for_comparison(dimension)
+            comparison_dimensions.append((dimension, selected))
             print(f"   ✅ 维度 '{dimension}': {data_count} 条数据")
         else:
             print(f"   ⏭️  跳过维度 '{dimension}': 数据不足 ({data_count} 条)")
@@ -84,10 +101,18 @@ def run_stage_l():
     total_success = 0
     total_fail = 0
 
-    for dimension in comparison_dimensions:
+    for dimension, selected_books in comparison_dimensions:
         try:
             print(f"\n   📊 对比维度: {dimension}")
-            result = stage.run(comparison_dimension=dimension)
+            book_names = None
+            if candidate_books:
+                # 增量模式：优先纳入新书，并用数据最丰富的已有书补足到至少 2 本
+                merged = list(dict.fromkeys(list(candidate_books) + list(selected_books)))
+                book_names = merged[:5]
+                if len(book_names) < 2:
+                    print(f"   ⏭️  新增书籍不足以对比维度 '{dimension}'，跳过")
+                    continue
+            result = stage.run(comparison_dimension=dimension, book_names=book_names)
             stats = stage.insert(result)
             books_count = len(result.get("books_analyzed", []))
             patterns_count = len(result.get("analysis", {}).get("common_patterns", []))
@@ -132,8 +157,8 @@ def run_stage_m():
         return 0, 1
 
 
-def run_stage_n():
-    """Stage N: 技法组合模板提取"""
+def run_stage_n(candidate_books=None):
+    """Stage N: 技法组合模板提取（candidate_books: 增量模式下仅收集新书数据）"""
     from stages.stage_n import StageN
 
     print("\n" + "=" * 50)
@@ -143,7 +168,7 @@ def run_stage_n():
     stage = StageN()
 
     try:
-        result = stage.run()
+        result = stage.run(book_names=candidate_books)
         stats = stage.insert(result)
         combos_count = len(result.get("combinations", []))
         scenes_count = len(result.get("scene_types_analyzed", []))
@@ -155,11 +180,12 @@ def run_stage_n():
 
 
 def main():
+    _setup_logging()
     parser = argparse.ArgumentParser(description="高级功能 Stage 独立执行脚本")
     parser.add_argument(
         "--only",
         choices=["L", "M", "N"],
-        help="只执行指定的 Stage（GR=题材裁决规则聚合）",
+        help="只执行指定的 Stage（L=跨书对比, M=错误模式, N=技法组合）",
     )
     parser.add_argument(
         "--skip",
@@ -191,6 +217,10 @@ def main():
     cursor = db.connect().cursor()
     cursor.execute("SELECT COUNT(DISTINCT book_name) FROM book_metadata")
     book_count = cursor.fetchone()[0]
+    cursor.execute(
+        "SELECT DISTINCT book_name FROM book_metadata WHERE book_name IS NOT NULL AND book_name != ''"
+    )
+    current_books = {row[0] for row in cursor.fetchall()}
 
     if book_count < 2:
         print(
@@ -202,21 +232,21 @@ def main():
 
     print(f"\n📚 知识库中共有 {book_count} 本书的数据")
 
-    # 增量模式：检查新增书籍数量
+    # 增量模式：按书名集合判断新增/替换，而不是只比较数量
     manifest = load_manifest()
-    last_advanced_run = manifest.get("last_advanced_run_book_count", 0)
-    new_books_since_last = book_count - last_advanced_run
+    last_books = manifest.get("last_advanced_run_books")
+    new_books = compute_new_books(manifest, current_books)
 
     if args.incremental:
-        if new_books_since_last <= 0:
+        if not new_books:
             print(
-                f"✅ 没有新增书籍（上次运行后知识库已有 {last_advanced_run} 本，当前 {book_count} 本），无需增量更新"
+                f"✅ 没有新增书籍（上次运行后已处理 {len(last_books or []) or manifest.get('last_advanced_run_book_count', 0)} 本，当前 {book_count} 本），无需增量更新"
             )
             return
-        print(f"📈 增量模式：自上次运行后新增 {new_books_since_last} 本书")
-    elif new_books_since_last > 0:
+        print(f"📈 增量模式：自上次运行后新增 {len(new_books)} 本书: {', '.join(new_books[:5])}")
+    elif new_books:
         print(
-            f"📈 提示：自上次高级分析后新增 {new_books_since_last} 本书，建议使用 --incremental 模式"
+            f"📈 提示：自上次高级分析后新增 {len(new_books)} 本书，建议使用 --incremental 模式"
         )
 
     print("🚀 开始执行高级功能 Stage...\n")
@@ -228,18 +258,16 @@ def main():
         stages_to_run = [s for s in stages_to_run if s != args.skip]
 
     results = {}
+    candidate_books = new_books if args.incremental else None
 
     if "L" in stages_to_run:
-        results["L"] = run_stage_l()
+        results["L"] = run_stage_l(candidate_books=candidate_books)
 
     if "M" in stages_to_run:
         results["M"] = run_stage_m()
 
     if "N" in stages_to_run:
-        results["N"] = run_stage_n()
-
-    if "GR" in stages_to_run:
-        print("   ⚠️ GR stage removed (genre_specific_techniques deleted)")
+        results["N"] = run_stage_n(candidate_books=candidate_books)
 
     # 汇总报告
     print("\n" + "=" * 50)
@@ -251,9 +279,14 @@ def main():
 
     print("\n🏆 高级功能执行完成！")
 
-    # 更新 manifest 中的上次运行书籍数
-    manifest["last_advanced_run_book_count"] = book_count
-    save_manifest(manifest)
+    # 只有全部 Stage 成功时才更新“已处理书目”，避免失败后下次增量误判为已完成
+    all_ok = bool(results) and all(fail == 0 for _, fail in results.values())
+    if all_ok:
+        manifest["last_advanced_run_books"] = sorted(current_books)
+        manifest["last_advanced_run_book_count"] = book_count
+        save_manifest(manifest)
+    else:
+        print("⚠️ 存在失败的 Stage，本次不更新增量进度记录，下次运行会重新处理新增书籍")
 
 
 if __name__ == "__main__":

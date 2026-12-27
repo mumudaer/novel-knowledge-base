@@ -1,11 +1,14 @@
 """
 样本库语义搜索接口
 """
+import logging
 from typing import Optional
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
 from core.chroma_client import get_chroma_manager
-from core.search_utils import hybrid_search
+from core.search_utils import hybrid_search, _build_chroma_where
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -15,7 +18,26 @@ class SearchRequest(BaseModel):
     book_name: Optional[str] = None
     category: Optional[str] = None
     scene_type: Optional[str] = None
+    description_type: Optional[str] = None
     limit: int = 5
+
+
+# 各集合实际拥有的过滤元数据键（不同集合的元数据 schema 不同）
+_COMMON_KEYS = ("book_name",)
+
+
+def _where_for(request: SearchRequest, supported_keys) -> Optional[dict]:
+    """只为目标集合实际存在的元数据键构造 where，避免整条查询恒为空。"""
+    filters = {}
+    if request.book_name:
+        filters["book_name"] = request.book_name
+    if "category" in supported_keys and request.category:
+        filters["category"] = request.category
+    if "scene_type" in supported_keys and request.scene_type:
+        filters["scene_type"] = request.scene_type
+    if "description_type" in supported_keys and request.description_type:
+        filters["description_type"] = request.description_type
+    return _build_chroma_where(filters)
 
 
 @router.post("/search")
@@ -26,73 +48,40 @@ def search_excerpts(request: SearchRequest):
     """
     chroma = get_chroma_manager()
 
-    # 构建过滤条件
-    where_filter = {}
-    if request.book_name:
-        where_filter["book_name"] = request.book_name
-    if request.category:
-        where_filter["category"] = request.category
-    if request.scene_type:
-        where_filter["scene_type"] = request.scene_type
-
-    where = where_filter if where_filter else None
-
     # 搜索三个集合
     results = {"dialogue": [], "description": [], "excerpts": []}
 
-    # 搜索对话样本
-    try:
-        dialogue_res = chroma.query(
-            "dialogue_samples_kb",
-            query_texts=[request.query],
-            n_results=request.limit,
-            where=where,
-        )
-        if dialogue_res and dialogue_res.get("ids"):
-            for i, doc_id in enumerate(dialogue_res["ids"][0]):
-                results["dialogue"].append({
-                    "id": doc_id,
-                    "text": dialogue_res["documents"][0][i],
-                    "metadata": dialogue_res["metadatas"][0][i] if dialogue_res.get("metadatas") else {},
-                })
-    except Exception:
-        pass
-
-    # 搜索描写样本
-    try:
-        desc_res = chroma.query(
+    # 集合元数据键：
+    # dialogue_samples_kb: book_name, chapter_id, scene_type
+    # description_samples_kb: book_name, chapter_id, description_type
+    # classic_excerpts: book_name, category, scene_type, style_tag
+    targets = [
+        ("dialogue", "dialogue_samples_kb", ("book_name", "scene_type")),
+        (
+            "description",
             "description_samples_kb",
-            query_texts=[request.query],
-            n_results=request.limit,
-            where=where,
-        )
-        if desc_res and desc_res.get("ids"):
-            for i, doc_id in enumerate(desc_res["ids"][0]):
-                results["description"].append({
-                    "id": doc_id,
-                    "text": desc_res["documents"][0][i],
-                    "metadata": desc_res["metadatas"][0][i] if desc_res.get("metadatas") else {},
-                })
-    except Exception:
-        pass
+            ("book_name", "description_type"),
+        ),
+        ("excerpts", "classic_excerpts", ("book_name", "category", "scene_type")),
+    ]
 
-    # 搜索经典摘录
-    try:
-        excerpt_res = chroma.query(
-            "classic_excerpts",
-            query_texts=[request.query],
-            n_results=request.limit,
-            where=where,
-        )
-        if excerpt_res and excerpt_res.get("ids"):
-            for i, doc_id in enumerate(excerpt_res["ids"][0]):
-                results["excerpts"].append({
-                    "id": doc_id,
-                    "text": excerpt_res["documents"][0][i],
-                    "metadata": excerpt_res["metadatas"][0][i] if excerpt_res.get("metadatas") else {},
-                })
-    except Exception:
-        pass
+    for result_key, collection_name, supported_keys in targets:
+        try:
+            res = chroma.query(
+                collection_name,
+                query_texts=[request.query],
+                n_results=request.limit,
+                where=_where_for(request, supported_keys),
+            )
+            if res and res.get("ids") and res["ids"][0]:
+                for i, doc_id in enumerate(res["ids"][0]):
+                    results[result_key].append({
+                        "id": doc_id,
+                        "text": res["documents"][0][i],
+                        "metadata": res["metadatas"][0][i] if res.get("metadatas") else {},
+                    })
+        except Exception as e:
+            logger.warning(f"样本搜索失败(collection={collection_name}): {e}")
 
     total = sum(len(v) for v in results.values())
     return {"success": True, "data": results, "total": total}

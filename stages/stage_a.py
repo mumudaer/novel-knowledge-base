@@ -54,26 +54,50 @@ class StageA(BaseStage):
         # 尝试恢复全量断点
         cache = self.load_cache()
         if cache and cache.get("stage") == "A":
-            cached_data = cache.get("data", [])
-            if len(cached_data) <= len(chapters) and all(
-                cached_data[i].get("id") == chapters[i].get("id")
-                for i in range(len(cached_data))
-            ):
+            cached_data = cache.get("data", []) or []
+            cache_valid = (
+                bool(cached_data)
+                and len(cached_data) <= len(chapters)
+                and all(
+                    cached_data[i].get("id") == chapters[i].get("id")
+                    for i in range(len(cached_data))
+                )
+                # 校验缓存完整性：summary 必须非空且不是失败占位
+                and all(
+                    item.get("summary", "") and item.get("summary") != "处理失败"
+                    for item in cached_data
+                )
+            )
+            # 先整批校验正文哈希，全部通过后再写入，避免部分字段被污染
+            if cache_valid:
+                for i, item in enumerate(cached_data):
+                    expected_hash = item.get("text_hash")
+                    actual_hash = hashlib.md5(
+                        chapters[i].get("text", "")[:200].encode()
+                    ).hexdigest()
+                    if expected_hash and expected_hash != actual_hash:
+                        cache_valid = False
+                        break
+            if cache_valid:
                 for i, item in enumerate(cached_data):
                     chapters[i]["summary"] = item.get("summary", "")
                     chapters[i]["character_state"] = item.get("character_state", {})
+                    chapters[i]["key_events"] = item.get("key_events", [])
+                    chapters[i]["scene_transitions"] = item.get(
+                        "scene_transitions", {}
+                    )
                     chapters[i]["information_flow"] = item.get("information_flow", {})
                     chapters[i]["emotion_arc"] = item.get("emotion_arc", "")
                     chapters[i]["time_progression"] = item.get("time_progression", "")
                     processed_chaps.append(chapters[i])
-                # 校验缓存完整性：summary 必须非空
-                if all(chap.get("summary", "") and chap.get("summary") != "处理失败" for chap in processed_chaps):
-                    finish_count = len(cached_data)
-                    last_char_state = processed_chaps[-1]["character_state"]
+                finish_count = len(cached_data)
+                last_char_state = processed_chaps[-1]["character_state"]
                 inferred_category = cache.get("inferred_category", self.category)
                 protagonist_names = set(cache.get("protagonist_names", []))
                 recent_texts = [c["text"] for c in processed_chaps[-3:]]
                 print(f"✅ [阶段A] 恢复全量断点：从第 {finish_count + 1} 章继续")
+            else:
+                logger.warning("⚠️ [阶段A] 缓存不完整/正文哈希不匹配，忽略缓存重新处理")
 
         # 尝试恢复窗口断点
         if not processed_chaps and os.path.exists(self.window_file):
@@ -291,31 +315,41 @@ class StageA(BaseStage):
         processed_chaps, _, _ = results
         cursor = self.db.connect().cursor()
 
-        existing_ids = self.db.get_existing_ids("plot_arcs", self.book_name, "chapter_id")
+        cursor.execute(
+            "SELECT chapter_id, summary FROM plot_arcs WHERE book_name = ?",
+            (self.book_name,),
+        )
+        existing_summaries = {row[0]: (row[1] or "") for row in cursor.fetchall()}
         stats = {"plot_arcs": 0, "graph_nodes": 0}
 
         for chap in tqdm(processed_chaps, desc="入库剧情"):
-            if chap["id"] not in existing_ids:
-                # 将 key_events 和 scene_transitions 合并到 character_state_json 中
-                extended_state = {
-                    "character_state": chap.get("character_state", {}),
-                    "key_events": chap.get("key_events", []),
-                    "scene_transitions": chap.get("scene_transitions", {}),
-                    "information_flow": chap.get("information_flow", {}),
-                    "emotion_arc": chap.get("emotion_arc", ""),
-                    "time_progression": chap.get("time_progression", ""),
-                }
-                cursor.execute(
-                    "INSERT OR REPLACE INTO plot_arcs VALUES (?,?,?,?,?)",
-                    (
-                        chap["id"],
-                        self.book_name,
-                        self.category,
-                        chap.get("summary", ""),
-                        json.dumps(extended_state, ensure_ascii=False),
-                    ),
-                )
-                stats["plot_arcs"] += 1
+            new_summary = (chap.get("summary") or "").strip()
+            existing_summary = existing_summaries.get(chap["id"], "").strip()
+            # 旧失败的空摘要允许被本次有效结果覆盖；但不用空摘要覆盖已有的有效摘要
+            if existing_summary and not new_summary:
+                continue
+
+            # 将 key_events 和 scene_transitions 合并到 character_state_json 中
+            extended_state = {
+                "character_state": chap.get("character_state", {}),
+                "key_events": chap.get("key_events", []),
+                "scene_transitions": chap.get("scene_transitions", {}),
+                "information_flow": chap.get("information_flow", {}),
+                "emotion_arc": chap.get("emotion_arc", ""),
+                "time_progression": chap.get("time_progression", ""),
+            }
+            cursor.execute(
+                "INSERT OR REPLACE INTO plot_arcs VALUES (?,?,?,?,?)",
+                (
+                    chap["id"],
+                    self.book_name,
+                    self.category,
+                    chap.get("summary", ""),
+                    json.dumps(extended_state, ensure_ascii=False),
+                ),
+            )
+            existing_summaries[chap["id"]] = new_summary
+            stats["plot_arcs"] += 1
 
         self.db.commit()
 

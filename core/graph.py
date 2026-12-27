@@ -39,11 +39,21 @@ class GraphManager:
                     self.graph = nx.read_graphml(self.graph_path)
                     logger.info(f"✅ 知识图谱加载成功: {self.graph_path}")
                 except Exception as e:
-                    logger.warning(f"⚠️ 知识图谱加载失败: {e}，将创建新图谱")
+                    # 不直接删除损坏文件：先改名备份，便于事后排查/恢复
+                    backup_path = ""
                     try:
-                        os.remove(self.graph_path)
-                    except Exception:
-                        pass
+                        from datetime import datetime as _dt
+
+                        backup_path = (
+                            f"{self.graph_path}.corrupt-{_dt.now().strftime('%Y%m%d-%H%M%S')}.bak"
+                        )
+                        os.replace(self.graph_path, backup_path)
+                    except Exception as backup_err:
+                        logger.warning(f"⚠️ 损坏图谱备份失败: {backup_err}")
+                    logger.warning(
+                        f"⚠️ 知识图谱加载失败: {e}，"
+                        f"{'已备份到 ' + backup_path if backup_path else '将创建新图谱'}"
+                    )
                     self.graph = nx.DiGraph()
             else:
                 self.graph = nx.DiGraph()
@@ -56,12 +66,20 @@ class GraphManager:
             if self.graph is None:
                 logger.warning("⚠️ 知识图谱未初始化，跳过保存")
                 return
+            tmp_path = f"{self.graph_path}.tmp"
             try:
                 sanitized = self._sanitize_graph()
-                nx.write_graphml(sanitized, self.graph_path)
+                # 原子写入：先写临时文件再替换，避免写入中断损坏原图谱
+                nx.write_graphml(sanitized, tmp_path)
+                os.replace(tmp_path, self.graph_path)
                 logger.info(f"✅ 知识图谱保存成功: {self.graph_path}")
             except Exception as e:
                 logger.error(f"❌ 知识图谱保存失败: {e}")
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except Exception:
+                    pass
 
     def _sanitize_graph(self) -> nx.DiGraph:
         """清理图谱中的非法字符（GraphML 格式要求）"""

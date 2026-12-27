@@ -24,6 +24,7 @@ class StageN(BaseStage):
     def run(
         self,
         scene_types: Optional[List[str]] = None,
+        book_names: Optional[List[str]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
         """
@@ -32,6 +33,7 @@ class StageN(BaseStage):
         Args:
             scene_types: 场景类型列表（如["打斗", "对话", "描写", "高潮", "转折", "揭秘"]）
                         默认提取所有类型
+            book_names: 可选，仅收集这些书的数据（增量模式使用）
 
         Returns:
             技法组合模板结果字典
@@ -42,7 +44,7 @@ class StageN(BaseStage):
             scene_types = ["打斗", "对话", "描写", "高潮", "转折", "揭秘"]
 
         # 1. 按场景类型收集相关数据
-        scene_data = self._collect_scene_data(scene_types)
+        scene_data = self._collect_scene_data(scene_types, book_names=book_names)
         
         if not scene_data:
             logger.warning("⚠️ [阶段N] 未收集到任何场景数据")
@@ -116,19 +118,31 @@ class StageN(BaseStage):
         logger.info(f"   ✅ [阶段N] {stats['technique_combinations']} 条技法组合已写入")
         return stats
 
-    def _collect_scene_data(self, scene_types: List[str]) -> Dict[str, List[Dict]]:
-        """按场景类型收集相关数据"""
+    def _collect_scene_data(
+        self,
+        scene_types: List[str],
+        book_names: Optional[List[str]] = None,
+    ) -> Dict[str, List[Dict]]:
+        """按场景类型收集相关数据（可按书过滤）"""
         cursor = self.db.connect().cursor()
         scene_data = defaultdict(list)
-        
+        book_names = [b for b in (book_names or []) if b]
+        book_clause = ""
+        book_params: List[str] = []
+        if book_names:
+            book_clause = " AND book_name IN (%s)" % ",".join("?" for _ in book_names)
+            book_params = list(book_names)
+
         for scene_type in scene_types:
             data_items = []
-            
+            like = f"%{scene_type}%"
+
             # 收集高潮构建链数据
             if scene_type in ["打斗", "高潮", "转折", "揭秘"]:
                 cursor.execute(
-                    "SELECT book_name, climax_name, buildup_steps_json, tension_escalation FROM climax_buildup_chains WHERE climax_name LIKE ? LIMIT 10",
-                    (f"%{scene_type}%",),
+                    "SELECT book_name, climax_name, buildup_steps_json, tension_escalation "
+                    "FROM climax_buildup_chains WHERE climax_name LIKE ?" + book_clause + " LIMIT 10",
+                    [like] + book_params,
                 )
                 for row in cursor.fetchall():
                     steps = json.loads(row[2]) if row[2] else []
@@ -139,11 +153,13 @@ class StageN(BaseStage):
                         "steps": steps,
                         "escalation": row[3],
                     })
-            
+
             # 收集高潮段落原文
             cursor.execute(
-                "SELECT book_name, excerpt_type, original_text, technique_analysis FROM climax_excerpts WHERE excerpt_type LIKE ? LIMIT 10",
-                (f"%{scene_type}%",),
+                "SELECT book_name, excerpt_type, original_text, technique_analysis FROM climax_excerpts WHERE excerpt_type LIKE ?"
+                + book_clause
+                + " LIMIT 10",
+                [like] + book_params,
             )
             for row in cursor.fetchall():
                 data_items.append({
@@ -153,11 +169,14 @@ class StageN(BaseStage):
                     "text": row[2][:300] if row[2] else "",
                     "analysis": row[3],
                 })
-            
+
             # 收集对话样本
             if scene_type == "对话":
                 cursor.execute(
-                    "SELECT book_name, scene_type, original_text, subtext, plot_function FROM dialogue_samples LIMIT 10"
+                    "SELECT book_name, scene_type, original_text, subtext, plot_function FROM dialogue_samples WHERE 1=1"
+                    + book_clause
+                    + " LIMIT 10",
+                    book_params,
                 )
                 for row in cursor.fetchall():
                     data_items.append({
@@ -168,11 +187,14 @@ class StageN(BaseStage):
                         "subtext": row[3],
                         "function": row[4],
                     })
-            
+
             # 收集描写样本
             if scene_type == "描写":
                 cursor.execute(
-                    "SELECT book_name, description_type, original_text, technique_analysis, sensory_details FROM description_samples LIMIT 10"
+                    "SELECT book_name, description_type, original_text, technique_analysis, sensory_details FROM description_samples WHERE 1=1"
+                    + book_clause
+                    + " LIMIT 10",
+                    book_params,
                 )
                 for row in cursor.fetchall():
                     data_items.append({
@@ -183,11 +205,14 @@ class StageN(BaseStage):
                         "analysis": row[3],
                         "sensory": row[4],
                     })
-            
+
             # 收集动作场景样本
             if scene_type == "打斗":
                 cursor.execute(
-                    "SELECT book_name, action_type, original_text, technique_analysis, pacing_analysis FROM action_scene_samples LIMIT 10"
+                    "SELECT book_name, action_type, original_text, technique_analysis, pacing_analysis FROM action_scene_samples WHERE 1=1"
+                    + book_clause
+                    + " LIMIT 10",
+                    book_params,
                 )
                 for row in cursor.fetchall():
                     data_items.append({
@@ -198,11 +223,13 @@ class StageN(BaseStage):
                         "analysis": row[3],
                         "pacing": row[4],
                     })
-            
+
             # 收集叙事技法
             cursor.execute(
-                "SELECT book_name, skill_name, analysis, original_example FROM skills WHERE scene_type LIKE ? LIMIT 10",
-                (f"%{scene_type}%",),
+                "SELECT book_name, skill_name, analysis, original_example FROM skills WHERE scene_type LIKE ?"
+                + book_clause
+                + " LIMIT 10",
+                [like] + book_params,
             )
             for row in cursor.fetchall():
                 data_items.append({
@@ -212,10 +239,10 @@ class StageN(BaseStage):
                     "analysis": row[2],
                     "example": row[3][:200] if row[3] else "",
                 })
-            
+
             if data_items:
                 scene_data[scene_type] = data_items
-        
+
         return dict(scene_data)
 
     def _build_combo_analysis_prompt(

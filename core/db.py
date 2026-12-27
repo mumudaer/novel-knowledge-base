@@ -60,7 +60,7 @@ class DatabaseManager:
         
         # Stage H 扩展: 信息揭露节奏、情感转变铺垫
         "revelation_pacing": "(id TEXT PRIMARY KEY, book_name TEXT, revelation_name TEXT, reveal_chapter TEXT, reveal_method TEXT, impact TEXT)",
-        "emotion_transition_patterns": "(id TEXT PRIMARY KEY, book_name TEXT, transition_type TEXT, foreshadowing_method TEXT)",
+        "emotion_transition_patterns": "(id TEXT PRIMARY KEY, book_name TEXT, transition_type TEXT, foreshadowing_method TEXT, original_example TEXT DEFAULT '')",
         
         # Stage H 扩展: 信息管理策略、高潮构建链、冲突升级阶梯
         "information_management": "(id TEXT PRIMARY KEY, book_name TEXT, strategy_type TEXT, target_info TEXT, conceal_method TEXT, reveal_timing TEXT, dramatic_purpose TEXT)",
@@ -163,37 +163,35 @@ class DatabaseManager:
             self._local.conn = None
 
     def init_tables(self):
-        """初始化所有表结构"""
+        """初始化所有表结构（非破坏性：只建缺失表/补缺失列，绝不自动 DROP 已有表）"""
         conn = self.connect()
         cursor = conn.cursor()
 
-        print("🔍 正在执行数据库结构强制校验...")
+        print("🔍 正在执行数据库结构校验...")
         for table_name, schema in self.TABLE_SCHEMAS.items():
             try:
                 cols = [
                     row[1]
                     for row in cursor.execute(f"PRAGMA table_info({table_name})").fetchall()
                 ]
-                need_rebuild = len(cols) == 0
-                
-                # 检查是否需要 chapter_id 字段
-                if (
-                    not need_rebuild
-                    and table_name in self.CHAPTER_ID_TABLES
-                    and "chapter_id" not in cols
-                ):
-                    need_rebuild = True
-
-                if need_rebuild:
-                    print(f"🔧 表 [{table_name}] 结构缺失或不兼容，正在强制重建...")
-                    cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
+                if len(cols) == 0:
                     cursor.execute(f"CREATE TABLE {table_name} {schema}")
-                else:
-                    cursor.execute(f"CREATE TABLE IF NOT EXISTS {table_name} {schema}")
+                    continue
+
+                cursor.execute(f"CREATE TABLE IF NOT EXISTS {table_name} {schema}")
+
+                # 兼容旧库：缺少 chapter_id 时增量补列，而不是删表重建
+                if table_name in self.CHAPTER_ID_TABLES and "chapter_id" not in cols:
+                    logger.warning(
+                        f"⚠️ 表 [{table_name}] 缺少 chapter_id 列，尝试 ALTER TABLE 补列"
+                    )
+                    cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN chapter_id TEXT")
             except Exception as e:
-                print(f"⚠️ 表 [{table_name}] 校验异常: {e}，强制重建...")
-                cursor.execute(f"DROP TABLE IF EXISTS {table_name}")
-                cursor.execute(f"CREATE TABLE {table_name} {schema}")
+                # 校验异常保留原表并记录错误，绝不 DROP 用户数据
+                logger.error(
+                    f"❌ 表 [{table_name}] 校验失败，已跳过（保留原表，不自动重建）: {e}"
+                )
+                print(f"⚠️ 表 [{table_name}] 校验异常: {e}（保留原表，不自动重建）")
 
         conn.commit()
         
@@ -209,7 +207,25 @@ class DatabaseManager:
                     logger.info(f"✅ 迁移 {t}: 添加 writing_quality 列")
             except Exception:
                 pass
-        
+
+        # 迁移: emotion_transition_patterns 补 original_example 列
+        try:
+            cols = [
+                row[1]
+                for row in cursor.execute(
+                    "PRAGMA table_info(emotion_transition_patterns)"
+                ).fetchall()
+            ]
+            if cols and "original_example" not in cols:
+                cursor.execute(
+                    "ALTER TABLE emotion_transition_patterns "
+                    "ADD COLUMN original_example TEXT DEFAULT ''"
+                )
+                logger.info("✅ 迁移 emotion_transition_patterns: 添加 original_example 列")
+        except Exception as e:
+            logger.warning(f"迁移 emotion_transition_patterns 失败: {e}")
+
+        conn.commit()
         print("✅ 数据库结构校验完毕。")
 
     def execute(self, query: str, params: tuple = ()) -> sqlite3.Cursor:

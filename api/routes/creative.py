@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 import uuid
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -466,7 +467,7 @@ def search_comprehensive(req: ComprehensiveSearchRequest):
         "world": ["world_settings_kb"],
         "character": ["character_profiles_kb"],
         "style": ["dialogue_samples_kb", "description_samples_kb"],
-        "plot": [],
+        "plot": ["macro_outlines_kb"],
         "excerpt": [
             "dialogue_samples_kb",
             "description_samples_kb",
@@ -505,21 +506,51 @@ def search_comprehensive(req: ComprehensiveSearchRequest):
                         }
                     )
 
-        # plot 维度走结构化查询（当前知识库无 book_structure，改查卷大纲 macro_outlines）
-        if dimension == "plot":
-            cursor.execute(
-                "SELECT book_name, volume_index, theme, conflict, arc "
-                "FROM macro_outlines LIMIT ?",
-                (req.limit,),
-            )
-            for row in cursor.fetchall():
-                dim_items.append(
-                    {
-                        "source": "macro_outlines",
-                        "text": f"第{row[1]}卷 | 主题:{row[2] or ''} | 冲突:{row[3] or ''} | 弧光:{row[4] or ''}",
-                        "metadata": {"book_name": row[0]},
-                    }
+        # plot 维度：优先用 macro_outlines_kb 做语义检索；
+        # 向量库无结果（如未建集合/未加载 embedding）时，按 req.text 关键词回退结构化查询
+        if dimension == "plot" and not dim_items:
+            # 中文无空格，整句 LIKE 基本匹配不到：长中文串切成 2-gram 关键词
+            runs = re.findall(r"[\u4e00-\u9fff]+|[A-Za-z0-9]{2,}", req.text or "")
+            keywords: List[str] = []
+            for run in runs:
+                if re.fullmatch(r"[\u4e00-\u9fff]+", run):
+                    if len(run) <= 4:
+                        keywords.append(run)
+                    else:
+                        keywords.extend(run[i : i + 2] for i in range(len(run) - 1))
+                        if len(run) <= 8:
+                            keywords.append(run)
+                else:
+                    keywords.append(run)
+            tokens = list(dict.fromkeys(keywords))[:12]
+            if tokens:
+                where_parts = []
+                params: List[Any] = []
+                for token in tokens:
+                    like = f"%{token}%"
+                    where_parts.append(
+                        "(theme LIKE ? OR conflict LIKE ? OR arc LIKE ?)"
+                    )
+                    params.extend([like, like, like])
+                sql = (
+                    "SELECT book_name, volume_index, theme, conflict, arc "
+                    "FROM macro_outlines WHERE "
+                    + " OR ".join(where_parts)
+                    + " LIMIT ?"
                 )
+                params.append(req.limit)
+                try:
+                    cursor.execute(sql, params)
+                    for row in cursor.fetchall():
+                        dim_items.append(
+                            {
+                                "source": "macro_outlines",
+                                "text": f"第{row[1]}卷 | 主题:{row[2] or ''} | 冲突:{row[3] or ''} | 弧光:{row[4] or ''}",
+                                "metadata": {"book_name": row[0]},
+                            }
+                        )
+                except Exception:
+                    dim_items = []
 
         dimension_results[dimension] = dim_items
 
@@ -1095,19 +1126,33 @@ def _query_table_generic(
     query_text: str = "",
     search_fields: List[str] = None,
     limit: int = 3,
+    filters: Optional[Dict[str, Any]] = None,
 ) -> List[Dict]:
-    """通用表查询辅助函数"""
+    """通用表查询辅助函数（关键词/过滤条件任一命中即返回；都为空时不返回任意行）"""
     if not search_fields:
         search_fields = columns[1:3]  # 默认搜索第2、3个字段
 
-    sql = f"SELECT {', '.join(columns)} FROM {table}"
-    params = []
+    conditions: List[str] = []
+    params: List[Any] = []
 
     if query_text:
-        conditions = [f"{field} LIKE ?" for field in search_fields]
-        sql += f" WHERE {' OR '.join(conditions)}"
-        params = [f"%{query_text}%"] * len(search_fields)
+        for field in search_fields:
+            conditions.append(f"{field} LIKE ?")
+            params.append(f"%{query_text}%")
+    for field, value in (filters or {}).items():
+        if value is None or value == "":
+            continue
+        if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", field):
+            continue
+        conditions.append(f"{field} LIKE ?")
+        params.append(f"%{value}%")
 
+    # 没有检索条件时返回空，避免返回表里任意前几行误导调用方
+    if not conditions:
+        return []
+
+    sql = f"SELECT {', '.join(columns)} FROM {table}"
+    sql += " WHERE " + " OR ".join(conditions)
     sql += f" LIMIT {limit}"
     cursor.execute(sql, params)
 
@@ -1219,15 +1264,25 @@ def context_aware_push(req: ContextPushRequest):
         if not config:
             continue
         try:
-            # climax_excerpts 支持按 excerpt_type 过滤
+            # climax_excerpts 支持按 excerpt_type 过滤；dialogue_samples 支持 scene_type 过滤
             search_text = query_text
             search_fields = config["search_fields"]
+            filters: Dict[str, Any] = {}
             if table == "climax_excerpts" and query_spec.get("type"):
                 search_text = query_spec["type"]
                 search_fields = ["excerpt_type"]
+            elif table == "dialogue_samples" and query_spec.get("scene_type"):
+                filters["scene_type"] = query_spec["scene_type"]
+            elif table == "description_samples" and query_spec.get("description_type"):
+                filters["description_type"] = query_spec["description_type"]
 
             rows = _query_table_generic(
-                cursor, table, config["columns"], search_text, search_fields
+                cursor,
+                table,
+                config["columns"],
+                search_text,
+                search_fields,
+                filters=filters,
             )
             for row in rows:
                 recommended["excerpts"].append(config["transform"](row))

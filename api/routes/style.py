@@ -8,6 +8,7 @@ from fastapi import APIRouter, Query
 from core.db import get_db_manager
 from core.chroma_client import get_chroma_manager
 from core.search_utils import hybrid_search
+from core.utils import query_to_dicts
 
 router = APIRouter()
 
@@ -39,6 +40,7 @@ def get_style_fingerprint(
 
     results = hybrid_search(
         table="author_fingerprints",
+        collection=None,
         columns=columns,
         query=query,
         filters=filters,
@@ -240,18 +242,7 @@ def get_transition_samples(
         params.append(f"%{transition_type}%")
 
     query += f" LIMIT {limit}"
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
-
-    columns = [
-        "id",
-        "book_name",
-        "chapter_id",
-        "transition_type",
-        "original_text",
-        "technique_analysis",
-    ]
-    results = [dict(zip(columns, row)) for row in rows]
+    results = query_to_dicts(cursor, query, tuple(params))
 
     return {"success": True, "data": results, "total": len(results)}
 
@@ -350,11 +341,7 @@ def get_narrative_distance(
         params.append(f"%{distance_type}%")
 
     query += f" LIMIT {limit}"
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
-
-    columns = ["id", "book_name", "chapter_id", "distance_type", "trigger_reason"]
-    results = [dict(zip(columns, row)) for row in rows]
+    results = query_to_dicts(cursor, query, tuple(params))
 
     return {"success": True, "data": results, "total": len(results)}
 
@@ -380,10 +367,6 @@ def get_show_tell_patterns(
         params.append(f"%{pattern_type}%")
 
     query += f" LIMIT {limit}"
-    cursor.execute(query, params)
-    rows = cursor.fetchall()
-
-    columns = ["id", "book_name", "chapter_id", "pattern_type", "switching_triggers"]
-    results = [dict(zip(columns, row)) for row in rows]
+    results = query_to_dicts(cursor, query, tuple(params))
 
     return {"success": True, "data": results, "total": len(results)}
