@@ -8,7 +8,7 @@ import json
 import uuid
 from datetime import datetime
 from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Query, HTTPException
+from fastapi import APIRouter, Query, Path, HTTPException
 from pydantic import BaseModel, Field
 import networkx as nx
 from core.db import get_db_manager
@@ -199,19 +199,9 @@ def search_character(
     }
 
 
-# ===================== 写作风格搜索 =====================
-
-
-@router.get("/search/style")
-
-
-# ===================== 大纲/结构搜索 =====================
-
-
-@router.get("/search/plot")
-
-
 # ===================== 正文样本搜索 =====================
+# 说明：旧别名 /search/style、/search/plot 已下线，写作风格与大纲查询请分别使用
+# /api/style/* 与 /api/plot/* 路由。
 
 
 @router.get("/search/excerpt")
@@ -459,12 +449,188 @@ def search_excerpt(
 
 
 @router.post("/search/comprehensive")
+def search_comprehensive(req: ComprehensiveSearchRequest):
+    """
+    综合语义搜索
+
+    发送一段创作内容文本，按指定维度返回最相关的标杆知识。
+    适用场景：创作 skill 生成初稿后，发送初稿文本让知识库返回最相似的标杆内容供参考。
+    """
+    chroma = get_chroma_manager()
+    db = get_db_manager()
+    cursor = db.connect().cursor()
+    dimension_results = {}
+
+    # 维度 → ChromaDB collection 映射
+    dimension_collections = {
+        "world": ["world_settings_kb"],
+        "character": ["character_profiles_kb"],
+        "style": ["dialogue_samples_kb", "description_samples_kb"],
+        "plot": [],
+        "excerpt": [
+            "dialogue_samples_kb",
+            "description_samples_kb",
+            "transition_samples_kb",
+        ],
+    }
+
+    for dimension in req.dimensions:
+        if dimension not in dimension_collections:
+            continue
+        collections = dimension_collections[dimension]
+        dim_items = []
+
+        # ChromaDB 语义搜索
+        for collection_name in collections:
+            try:
+                chroma_res = chroma.query(
+                    collection_name,
+                    query_texts=[req.text],
+                    n_results=req.limit,
+                )
+            except Exception:
+                chroma_res = None
+            if chroma_res and chroma_res.get("ids") and chroma_res["ids"][0]:
+                for i, doc_id in enumerate(chroma_res["ids"][0]):
+                    dim_items.append(
+                        {
+                            "id": doc_id,
+                            "source": collection_name,
+                            "text": chroma_res["documents"][0][i]
+                            if chroma_res.get("documents")
+                            else "",
+                            "metadata": chroma_res["metadatas"][0][i]
+                            if chroma_res.get("metadatas")
+                            else {},
+                        }
+                    )
+
+        # plot 维度走结构化查询（当前知识库无 book_structure，改查卷大纲 macro_outlines）
+        if dimension == "plot":
+            cursor.execute(
+                "SELECT book_name, volume_index, theme, conflict, arc "
+                "FROM macro_outlines LIMIT ?",
+                (req.limit,),
+            )
+            for row in cursor.fetchall():
+                dim_items.append(
+                    {
+                        "source": "macro_outlines",
+                        "text": f"第{row[1]}卷 | 主题:{row[2] or ''} | 冲突:{row[3] or ''} | 弧光:{row[4] or ''}",
+                        "metadata": {"book_name": row[0]},
+                    }
+                )
+
+        dimension_results[dimension] = dim_items
+
+    total = sum(len(v) for v in dimension_results.values())
+    _log_search("default", "comprehensive", req.text[:200], total)
+
+    return {
+        "success": True,
+        "data": dimension_results,
+        "total": total,
+    }
 
 
 # ===================== 按书名检索全部知识 =====================
 
 
 @router.get("/search/by-book")
+def search_by_book(
+    book_name: str = Query(..., description="书名"),
+):
+    """
+    按书名检索全部知识
+
+    返回该书在知识库中的所有维度数据概览。
+    适用场景：想深入了解某本标杆作品的全貌。
+    """
+    db = get_db_manager()
+    cursor = db.connect().cursor()
+    overview = {"book_name": book_name, "sections": {}}
+
+    # 书籍元信息
+    cursor.execute(
+        "SELECT author, category, total_chapters, total_words "
+        "FROM book_metadata WHERE book_name=? LIMIT 1",
+        (book_name,),
+    )
+    row = cursor.fetchone()
+    if row:
+        overview["sections"]["metadata"] = {
+            "author": row[0],
+            "category": row[1],
+            "total_chapters": row[2],
+            "total_words": row[3],
+        }
+
+    # 世界观
+    cursor.execute(
+        "SELECT module, entity FROM world_settings WHERE book_name=? LIMIT 20",
+        (book_name,),
+    )
+    overview["sections"]["world_settings"] = [
+        {"module": r[0], "entity": r[1]} for r in cursor.fetchall()
+    ]
+
+    # 人物
+    cursor.execute(
+        "SELECT name, role_type FROM character_profiles WHERE book_name=? LIMIT 20",
+        (book_name,),
+    )
+    overview["sections"]["character_profiles"] = [
+        {"name": r[0], "role_type": r[1]} for r in cursor.fetchall()
+    ]
+
+    # 卷大纲
+    cursor.execute(
+        "SELECT volume_index, theme, conflict FROM macro_outlines "
+        "WHERE book_name=? ORDER BY volume_index LIMIT 50",
+        (book_name,),
+    )
+    overview["sections"]["macro_outlines"] = [
+        {"volume_index": r[0], "theme": r[1], "conflict": r[2]}
+        for r in cursor.fetchall()
+    ]
+
+    # 主线
+    cursor.execute(
+        "SELECT theme FROM plot_lines WHERE book_name=? AND line_type='main' LIMIT 1",
+        (book_name,),
+    )
+    row = cursor.fetchone()
+    if row:
+        overview["sections"]["main_plot"] = {"theme": row[0]}
+
+    # 数量统计
+    count_tables = {
+        "volume_count": "macro_outlines",
+        "plot_line_count": "plot_lines",
+        "dialogue_sample_count": "dialogue_samples",
+        "description_sample_count": "description_samples",
+        "faction_network_count": "faction_networks",
+        "memorable_quote_count": "memorable_quotes",
+        "skill_count": "skills",
+    }
+    for key, table_name in count_tables.items():
+        cursor.execute(f"SELECT COUNT(*) FROM {table_name} WHERE book_name=?", (book_name,))
+        overview["sections"][key] = cursor.fetchone()[0]
+
+    # 势力网络
+    cursor.execute(
+        "SELECT faction_a, faction_b, relation_type FROM faction_networks "
+        "WHERE book_name=? LIMIT 10",
+        (book_name,),
+    )
+    overview["sections"]["faction_networks"] = [
+        {"faction_a": r[0], "faction_b": r[1], "relation_type": r[2]}
+        for r in cursor.fetchall()
+    ]
+
+    _log_search("default", "by_book", book_name, 1)
+
+    return {"success": True, "data": overview}
 
 
 # ===================== 正文质量评审 =====================
@@ -780,33 +946,11 @@ def graph_statistics():
         }
 
 
-# ===================== 搜索历史 =====================
-
-# ===================== 感情线搜索 =====================
-
-
-@router.get("/search/romance")
-
-
-# ===================== 线索/推理搜索 =====================
-
-
-@router.get("/search/mystery")
-
-
-# ===================== 升级体系搜索 =====================
-
-
-@router.get("/search/progression")
-
-
-# ===================== 类型技法搜索 =====================
-
-
-@router.get("/search/genre-technique")
-
-
 # ===================== 书籍列表 =====================
+# 说明：旧别名 /search/romance、/search/mystery、/search/progression、
+# /search/genre-technique 依赖的 romance_lines / mystery_clues / progression_systems /
+# genre_specific_techniques 表已从数据库移除，接口已下线（感情线/悬疑线可改用
+# /api/kb/graph/plot-lines 或 /api/plot/* 查询）。
 
 
 @router.get("/books")
@@ -972,6 +1116,298 @@ def _query_table_generic(
 
 
 @router.post("/context-push")
+def context_aware_push(req: ContextPushRequest):
+    """
+    上下文感知推荐
+
+    根据当前创作上下文，自动识别场景类型并推送最相关的标杆知识。
+    适用场景：创作时不知道"该参考什么"，让知识库主动推荐。
+    """
+    from core.context_analyzer import get_context_analyzer
+
+    analyzer = get_context_analyzer()
+
+    # 1. 分析上下文，识别场景
+    analysis = analyzer.analyze_context(
+        context_text=req.context_text,
+        creation_stage=req.creation_stage,
+        genre=req.genre,
+    )
+
+    # 2. 根据查询策略查询相关知识
+    db = get_db_manager()
+    cursor = db.connect().cursor()
+    strategy = analysis.get("query_strategy", {}) or {}
+
+    recommended = {
+        "excerpts": [],
+        "techniques": [],
+        "structure_tips": [],
+        "common_mistakes": [],
+    }
+
+    def _json_len(value) -> int:
+        try:
+            parsed = json.loads(value) if value else []
+            return len(parsed)
+        except Exception:
+            return 0
+
+    # 查询范文（仅保留当前数据库仍存在的表）
+    excerpt_table_configs = {
+        "dialogue_samples": {
+            "columns": ["book_name", "scene_type", "original_text", "subtext"],
+            "search_fields": ["original_text", "subtext"],
+            "transform": lambda row: {
+                "type": "dialogue",
+                "book_name": row["book_name"],
+                "scene_type": row["scene_type"],
+                "text": (row["original_text"] or "")[:200],
+                "subtext": row["subtext"],
+            },
+        },
+        "description_samples": {
+            "columns": ["book_name", "description_type", "original_text", "technique_analysis"],
+            "search_fields": ["original_text", "technique_analysis"],
+            "transform": lambda row: {
+                "type": "description",
+                "book_name": row["book_name"],
+                "desc_type": row["description_type"],
+                "text": (row["original_text"] or "")[:200],
+                "analysis": row["technique_analysis"],
+            },
+        },
+        "action_scene_samples": {
+            "columns": ["book_name", "action_type", "original_text", "technique_analysis"],
+            "search_fields": ["original_text", "action_type"],
+            "transform": lambda row: {
+                "type": "action",
+                "book_name": row["book_name"],
+                "action_type": row["action_type"],
+                "text": (row["original_text"] or "")[:200],
+                "analysis": row["technique_analysis"],
+            },
+        },
+        "climax_excerpts": {
+            "columns": ["book_name", "excerpt_type", "original_text", "technique_analysis"],
+            "search_fields": ["original_text"],
+            "transform": lambda row: {
+                "type": "climax",
+                "book_name": row["book_name"],
+                "excerpt_type": row["excerpt_type"],
+                "text": (row["original_text"] or "")[:200],
+                "analysis": row["technique_analysis"],
+            },
+        },
+        "world_settings": {
+            "columns": ["book_name", "module", "entity", "content"],
+            "search_fields": ["content", "entity"],
+            "transform": lambda row: {
+                "type": "world",
+                "book_name": row["book_name"],
+                "module": row["module"],
+                "entity": row["entity"],
+                "content": (row["content"] or "")[:200],
+            },
+        },
+    }
+
+    for query_spec in strategy.get("excerpts", []):
+        table = query_spec.get("table", "")
+        query_text = query_spec.get("query", "")
+        config = excerpt_table_configs.get(table)
+        if not config:
+            continue
+        try:
+            # climax_excerpts 支持按 excerpt_type 过滤
+            search_text = query_text
+            search_fields = config["search_fields"]
+            if table == "climax_excerpts" and query_spec.get("type"):
+                search_text = query_spec["type"]
+                search_fields = ["excerpt_type"]
+
+            rows = _query_table_generic(
+                cursor, table, config["columns"], search_text, search_fields
+            )
+            for row in rows:
+                recommended["excerpts"].append(config["transform"](row))
+        except Exception:
+            continue
+
+    # 查询技法
+    technique_table_configs = {
+        "skills": {
+            "columns": ["book_name", "skill_name", "analysis"],
+            "search_fields": ["skill_name", "analysis"],
+            "transform": lambda row: {
+                "type": "skill",
+                "book_name": row["book_name"],
+                "skill_name": row["skill_name"],
+                "analysis": (row["analysis"] or "")[:150],
+            },
+        },
+        "character_speech_style": {
+            "columns": ["book_name", "character_name", "catchphrases", "vocabulary_preference"],
+            "search_fields": ["character_name", "catchphrases"],
+            "transform": lambda row: {
+                "type": "speech_style",
+                "book_name": row["book_name"],
+                "character": row["character_name"],
+                "catchphrases": row["catchphrases"],
+                "vocabulary": row["vocabulary_preference"],
+            },
+        },
+        "climax_buildup_chains": {
+            "columns": ["book_name", "climax_name", "buildup_steps_json", "tension_escalation"],
+            "search_fields": ["climax_name", "tension_escalation"],
+            "transform": lambda row: {
+                "type": "buildup_chain",
+                "book_name": row["book_name"],
+                "climax_name": row["climax_name"],
+                "steps_count": _json_len(row["buildup_steps_json"]),
+                "escalation": row["tension_escalation"],
+            },
+        },
+        "technique_combinations": {
+            "columns": ["benchmark_book", "combo_name", "technique_sequence_json", "applicable_scenarios"],
+            "search_fields": ["combo_name", "applicable_scenarios"],
+            "transform": lambda row: {
+                "type": "combo",
+                "book_name": row["benchmark_book"],
+                "combo_name": row["combo_name"],
+                "sequence_count": _json_len(row["technique_sequence_json"]),
+                "scenarios": row["applicable_scenarios"],
+            },
+        },
+        "sensory_mappings": {
+            "columns": ["book_name", "emotion", "show_not_tell", "analysis"],
+            "search_fields": ["emotion", "analysis"],
+            "transform": lambda row: {
+                "type": "sensory",
+                "book_name": row["book_name"],
+                "emotion": row["emotion"],
+                "show_not_tell": row["show_not_tell"],
+                "analysis": (row["analysis"] or "")[:100],
+            },
+        },
+        "information_management": {
+            "columns": ["book_name", "strategy_type", "target_info", "dramatic_purpose"],
+            "search_fields": ["target_info", "strategy_type"],
+            "transform": lambda row: {
+                "type": "info_management",
+                "book_name": row["book_name"],
+                "strategy": row["strategy_type"],
+                "target_info": row["target_info"],
+                "purpose": row["dramatic_purpose"],
+            },
+        },
+    }
+
+    for query_spec in strategy.get("techniques", []):
+        table = query_spec.get("table", "")
+        query_text = query_spec.get("query", "")
+        scene_type = query_spec.get("scene_type", "")
+        config = technique_table_configs.get(table)
+        if not config:
+            continue
+        try:
+            search_text = query_text
+            search_fields = config["search_fields"]
+            if table == "technique_combinations" and scene_type:
+                search_text = scene_type
+                search_fields = ["scene_type"]
+
+            rows = _query_table_generic(
+                cursor, table, config["columns"], search_text, search_fields
+            )
+            for row in rows:
+                recommended["techniques"].append(config["transform"](row))
+        except Exception:
+            continue
+
+    # 查询结构建议
+    structure_table_configs = {
+        "macro_outlines": {
+            "columns": ["book_name", "volume_index", "theme", "conflict"],
+            "search_fields": ["theme", "conflict"],
+            "transform": lambda row: {
+                "type": "outline",
+                "book_name": row["book_name"],
+                "volume": row["volume_index"],
+                "theme": row["theme"],
+                "conflict": row["conflict"],
+            },
+        },
+        "cross_book_comparisons": {
+            "columns": ["comparison_dimension", "books_analyzed", "common_patterns_json", "best_practices"],
+            "search_fields": ["comparison_dimension"],
+            "transform": lambda row: {
+                "type": "comparison",
+                "dimension": row["comparison_dimension"],
+                "books_count": _json_len(row["books_analyzed"]),
+                "patterns_count": _json_len(row["common_patterns_json"]),
+                "best_practices": (row["best_practices"] or "")[:200],
+            },
+        },
+    }
+
+    for query_spec in strategy.get("structure_tips", []):
+        table = query_spec.get("table", "")
+        query_text = query_spec.get("query", "")
+        dimension = query_spec.get("dimension", "")
+        config = structure_table_configs.get(table)
+        if not config:
+            continue
+        try:
+            search_text = query_text
+            if table == "cross_book_comparisons" and dimension:
+                search_text = dimension
+            rows = _query_table_generic(
+                cursor, table, config["columns"], search_text, config["search_fields"]
+            )
+            for row in rows:
+                recommended["structure_tips"].append(config["transform"](row))
+        except Exception:
+            continue
+
+    # 查询常见错误
+    for query_spec in strategy.get("common_mistakes", []):
+        dimension = query_spec.get("dimension", "")
+        try:
+            sql = "SELECT mistake_name, typical_manifestation, correction_direction FROM common_mistakes"
+            params = []
+            if dimension:
+                sql += " WHERE dimension LIKE ?"
+                params.append(f"%{dimension}%")
+            sql += " ORDER BY frequency DESC LIMIT 3"
+            cursor.execute(sql, params)
+            for row in cursor.fetchall():
+                recommended["common_mistakes"].append(
+                    {
+                        "mistake_name": row[0],
+                        "manifestation": row[1],
+                        "correction": row[2],
+                    }
+                )
+        except Exception:
+            continue
+
+    _log_search(
+        req.project_name or "default",
+        "context_push",
+        analysis.get("detected_scene", ""),
+        sum(len(v) for v in recommended.values()),
+    )
+
+    return {
+        "success": True,
+        "data": {
+            "detected_scene": analysis.get("detected_scene", ""),
+            "detected_sub_type": analysis.get("detected_sub_type", ""),
+            "detected_mood": analysis.get("detected_mood", ""),
+            "recommended": recommended,
+        },
+    }
 
 
 # ===================== 技法组合模板查询 =====================
@@ -1746,10 +2182,10 @@ def query_patterns(
     }
 
 
-@router.get("/benchmarks/{dimension}")
-
-
 # ===================== 事件因果图谱接口 =====================
+# 说明：旧别名 /benchmarks/{dimension} 依赖已移除的 book_structure /
+# climax_point_distribution 等表，接口已下线；请改用 /events/{book_name}
+# 或 /causal-chain/{book_name}。
 
 
 @router.get("/events/{book_name}")
@@ -2040,7 +2476,7 @@ def get_anti_ai_patterns():
 
 @router.get("/genre-rules/{genre}")
 def get_genre_rules(
-    genre: str = Query(..., description="题材标签"),
+    genre: str = Path(..., description="题材标签"),
 ):
     """查询该题材的裁决规则（genre_rules表已废弃）"""
     return {"success": True, "data": [], "total": 0}

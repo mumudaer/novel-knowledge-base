@@ -76,14 +76,14 @@ Skill 将标杆知识与初稿对比，完善/打磨/优化创作内容
 ### 3. 写作风格/技法参考
 > 场景：Skill 写了一段对话，想看看标杆作品怎么处理对话中的潜台词
 
-- `GET /api/kb/search/style?technique_type=dialogue` → 返回对话样本+潜台词分析
-- `GET /api/kb/search/style?query=如何写好打脸爽点` → 语义搜索相关技法
+- `GET /api/style/dialogue-samples?scene_type=对话` → 返回对话样本+潜台词分析
+- `GET /api/style/skills?skill_name=打脸` → 按技法名称检索相关写作技法
 
 ### 4. 大纲/结构设计参考
 > 场景：Skill 在设计三幕结构，想参考标杆作品的结构编排
 
-- `GET /api/kb/search/plot?structure_type=三幕结构` → 返回标杆作品的结构分析
-- `GET /api/kb/search/plot?query=冲突升级方式` → 语义搜索冲突设计
+- `GET /api/plot/volume-outlines?book_name=诡秘之主` → 返回标杆作品的分卷大纲（主题/冲突/弧光）
+- `GET /api/plot/conflict-escalation?book_name=诡秘之主` → 返回标杆作品的冲突升级设计
 
 ### 5. 正文范文参考
 > 场景：Skill 要写一段打斗场景，想看看标杆作品的打斗是怎么写的
@@ -335,6 +335,8 @@ novel-knowledge-base/
 | GET | `/api/kb/search/world` | 世界观知识搜索（按模块/语义混合检索） |
 | GET | `/api/kb/search/character` | 人物档案搜索（按角色类型/语义） |
 | GET | `/api/kb/search/excerpt` | 正文样本搜索（对话/描写/转场，按场景类型/语义） |
+| POST | `/api/kb/search/comprehensive` | 综合语义搜索（按 world/character/style/plot/excerpt 多维返回） |
+| GET | `/api/kb/search/by-book` | 按书名检索全部知识概览（`book_name` 必填） |
 | POST | `/api/kb/review` | 正文质量评审（写 `chapter_reviews`） |
 | GET | `/api/kb/review/{project_name}/{chapter_index}` | 查询评审结果 |
 | POST | `/api/kb/recommend` | 知识库引用推荐（写 `kb_references`） |
@@ -351,20 +353,17 @@ novel-knowledge-base/
 | GET | `/api/kb/graph/plot-lines` | 知识图谱：剧情线查询 |
 | POST | `/api/kb/enhance` | 通用增强接口（按文本检索可参考知识） |
 | POST | `/api/kb/search/context` | 上下文感知搜索 |
+| POST | `/api/kb/context-push` | 上下文感知推荐（识别场景并推送范文/技法/结构建议/常见错误） |
 | GET | `/api/kb/patterns/{pattern_type}` | 模式库接口 |
 | GET | `/api/kb/events/{book_name}` | 查询书籍关键事件列表 |
 | GET | `/api/kb/causal-chain/{book_name}` | 查询事件因果链 |
 | GET | `/api/kb/anti-ai-patterns` | 获取去 AI 味判据库 |
 | GET | `/api/kb/genre-rules/{genre}` | 题材裁决规则（`genre_rules` 表已废弃，返回静态规则） |
 
-> **历史别名（待清理）**：`creative.py` 中保留了一些悬空装饰器，导致以下路径实际绑定到了
-> 后一个处理函数，调用前请留意：
-> `GET /search/style`、`GET /search/plot` → `search_excerpt`；
-> `POST /search/comprehensive`、`GET /search/by-book` → `review_chapter`；
-> `GET /search/romance`、`/search/mystery`、`/search/progression`、`/search/genre-technique` → `list_books`；
-> `POST /context-push` → `search_combos`；
-> `GET /benchmarks/{dimension}` → `query_story_events`。
-> 新代码请优先使用上表中的正式接口。
+> **已下线接口**：旧别名 `/api/kb/search/style`、`/api/kb/search/plot` 请改用
+> `/api/style/*`、`/api/plot/*`；依赖已移除数据表的 `/api/kb/search/romance`、
+> `/api/kb/search/mystery`、`/api/kb/search/progression`、`/api/kb/search/genre-technique`、
+> `/api/kb/benchmarks/{dimension}` 已移除，感情线/悬疑线可改用 `/api/kb/graph/plot-lines`。
 
 ### 知识库维度查询（按维度精查）
 
