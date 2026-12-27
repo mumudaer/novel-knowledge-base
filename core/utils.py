@@ -5,6 +5,7 @@
 import os
 import re
 import json
+import shutil
 import hashlib
 import logging
 from typing import List, Dict, Any, Tuple, Optional
@@ -550,18 +551,24 @@ def save_state_atomic(filepath: str, data: Dict[str, Any]):
 
 
 def load_manifest() -> Dict:
-    """加载处理进度清单（支持新旧两种格式）"""
-    if os.path.exists(MANIFEST_FILE):
+    """加载处理进度清单（支持新旧两种格式；主文件损坏时回退到 .bak 备份）"""
+    for path in (MANIFEST_FILE, MANIFEST_FILE + ".bak"):
+        if not os.path.exists(path):
+            continue
         try:
-            with open(MANIFEST_FILE, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                continue
             # 确保新字段存在
             data.setdefault("completed_books", [])
             data.setdefault("current_processing", None)
             data.setdefault("book_progress", {})
+            if path != MANIFEST_FILE:
+                logger.warning(f"manifest 主文件不可用，已从备份恢复: {path}")
             return data
         except Exception:
-            pass
+            continue
 
     return {
         "completed_books": [],
@@ -571,7 +578,14 @@ def load_manifest() -> Dict:
 
 
 def save_manifest(data: Dict):
-    """保存处理进度清单（复用原子写入逻辑，防止断电损坏）"""
+    """保存处理进度清单（原子写入；覆盖前把上一版保留为 .bak，防止误覆盖后无法恢复）"""
+    if os.path.exists(MANIFEST_FILE):
+        try:
+            bak_tmp = MANIFEST_FILE + ".bak.tmp"
+            shutil.copyfile(MANIFEST_FILE, bak_tmp)
+            os.replace(bak_tmp, MANIFEST_FILE + ".bak")
+        except Exception as e:
+            logger.warning(f"备份 manifest 失败（继续保存主文件）: {e}")
     save_state_atomic(MANIFEST_FILE, data)
 
 

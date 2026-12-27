@@ -17,7 +17,9 @@ class DatabaseManager:
     # 表结构定义
     TABLE_SCHEMAS = {
         # Stage A: 剧情脉络
-        "plot_arcs": "(chapter_id TEXT PRIMARY KEY, book_name TEXT, category TEXT, summary TEXT, character_state_json TEXT)",
+        # 注意：主键必须包含 book_name。旧版只用 chapter_id 作主键，而 chapter_id 不含书名，
+        # 不同书的同名章节（如“第1章”“分块_1”）会互相覆盖。
+        "plot_arcs": "(chapter_id TEXT, book_name TEXT, category TEXT, summary TEXT, character_state_json TEXT, PRIMARY KEY (book_name, chapter_id))",
         
         # Stage B: 写作技法
         "skills": "(id TEXT PRIMARY KEY, book_name TEXT, chapter_id TEXT, category TEXT, scene_type TEXT, skill_name TEXT, analysis TEXT, original_example TEXT, tags TEXT)",
@@ -194,7 +196,59 @@ class DatabaseManager:
                 print(f"⚠️ 表 [{table_name}] 校验异常: {e}（保留原表，不自动重建）")
 
         conn.commit()
-        
+
+        # 迁移: plot_arcs 旧主键只有 chapter_id（跨书同名章节互相覆盖）→ 复合主键 (book_name, chapter_id)
+        try:
+            pk_cols = [
+                row[1]
+                for row in sorted(
+                    cursor.execute("PRAGMA table_info(plot_arcs)").fetchall(),
+                    key=lambda r: r[5],
+                )
+                if row[5] > 0
+            ]
+            if pk_cols == ["chapter_id"]:
+                logger.warning(
+                    "⚠️ plot_arcs 主键为旧版 (chapter_id)，正在迁移为 (book_name, chapter_id)..."
+                )
+                conn.execute("BEGIN IMMEDIATE")
+                cursor.execute("DROP TABLE IF EXISTS plot_arcs__old_pk")
+                cursor.execute("ALTER TABLE plot_arcs RENAME TO plot_arcs__old_pk")
+                cursor.execute(
+                    f"CREATE TABLE plot_arcs {self.TABLE_SCHEMAS['plot_arcs']}"
+                )
+                old_cols = [
+                    row[1]
+                    for row in cursor.execute(
+                        "PRAGMA table_info(plot_arcs__old_pk)"
+                    ).fetchall()
+                ]
+                common_cols = [
+                    c
+                    for c in [
+                        "chapter_id",
+                        "book_name",
+                        "category",
+                        "summary",
+                        "character_state_json",
+                    ]
+                    if c in old_cols
+                ]
+                col_sql = ", ".join(common_cols)
+                cursor.execute(
+                    f"INSERT OR REPLACE INTO plot_arcs ({col_sql}) "
+                    f"SELECT {col_sql} FROM plot_arcs__old_pk"
+                )
+                cursor.execute("DROP TABLE plot_arcs__old_pk")
+                conn.commit()
+                logger.info("✅ 迁移 plot_arcs: 主键改为 (book_name, chapter_id)，旧数据已保留")
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"迁移 plot_arcs 主键失败（保留原表，下次启动重试）: {e}")
+
         # 迁移: 添加 writing_quality 列 (v2.0)
         _WQ_TABLES = ["dialogue_samples", "description_samples", "transition_samples",
                        "narrative_distance", "show_tell_patterns", "action_scene_samples",

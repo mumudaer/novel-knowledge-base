@@ -161,6 +161,15 @@ class TestFixedApiEndpoints(_MemoryDBTestCase):
             "INSERT INTO world_settings (id, book_name, module, entity) VALUES (?,?,?,?)",
             ("w2", "测试书", "世界观", "乙设定"),
         )
+        c.executemany(
+            "INSERT INTO conflict_escalation "
+            "(id, book_name, conflict_line, escalation_steps_json, escalation_pattern) "
+            "VALUES (?,?,?,?,?)",
+            [
+                ("ce1", "测试书", "家族冲突", '["试探","摊牌"]', "逐级升级"),
+                ("ce2", "测试书", "宗门冲突", '["初遇","决裂"]', "对立加深"),
+            ],
+        )
         c.execute(
             "INSERT INTO character_behavior_marks "
             "(id, book_name, character_name, habitual_actions, behavior_samples_json) "
@@ -216,13 +225,30 @@ class TestFixedApiEndpoints(_MemoryDBTestCase):
         et = plot.get_emotion_transitions("测试书", 50, 0)
         self.assertEqual(et["data"][0]["original_example"], "原文示例")
 
-    def test_worldbuilding_conflicts_sql_and_order(self):
-        res = worldbuilding.get_conflicts("测试书")
+    def test_worldbuilding_conflicts_queries_conflict_escalation(self):
+        res = worldbuilding.get_conflicts("测试书", limit=50, offset=0)
         self.assertTrue(res["success"])
         self.assertEqual(res["total"], 2)
-        self.assertEqual(set(res["data"][0].keys()), {"book_name", "module", "entity"})
-        modules = [r["module"] for r in res["data"]]
-        self.assertEqual(modules, sorted(modules))
+        first = res["data"][0]
+        self.assertEqual(
+            set(first.keys()),
+            {
+                "id",
+                "book_name",
+                "conflict_line",
+                "escalation_steps",
+                "escalation_pattern",
+            },
+        )
+        self.assertEqual(first["conflict_line"], "宗门冲突")
+        self.assertEqual(first["escalation_steps"], ["初遇", "决裂"])
+        self.assertEqual(first["escalation_pattern"], "对立加深")
+
+        # limit / offset 生效
+        page = worldbuilding.get_conflicts("测试书", limit=1, offset=1)
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["data"][0]["conflict_line"], "家族冲突")
+        self.assertEqual(page["data"][0]["escalation_steps"], ["试探", "摊牌"])
 
     def test_character_behavior_uses_sql_without_collection(self):
         res = character.get_behavior_marks("测试书", None)
@@ -501,6 +527,100 @@ class TestInitTablesNonDestructive(unittest.TestCase):
                 db.close()
 
 
+    def test_plot_arcs_legacy_pk_migrated_to_composite_and_keeps_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "legacy_plot_arcs.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE plot_arcs (chapter_id TEXT PRIMARY KEY, book_name TEXT, "
+                "category TEXT, summary TEXT, character_state_json TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO plot_arcs VALUES ('第1章','书A','玄幻','A的摘要','{}')"
+            )
+            conn.execute(
+                "INSERT INTO plot_arcs VALUES ('第2章','书B','玄幻','B的摘要','{}')"
+            )
+            conn.commit()
+            conn.close()
+
+            db = DatabaseManager(db_path)
+            try:
+                with redirect_stdout(io.StringIO()):
+                    db.init_tables()
+                cursor = db.connect().cursor()
+                info = cursor.execute("PRAGMA table_info(plot_arcs)").fetchall()
+                pk_cols = [r[1] for r in sorted(info, key=lambda r: r[5]) if r[5] > 0]
+                self.assertEqual(pk_cols, ["book_name", "chapter_id"])
+
+                # 旧数据保留
+                rows = cursor.execute(
+                    "SELECT book_name, summary FROM plot_arcs ORDER BY chapter_id"
+                ).fetchall()
+                self.assertEqual(rows, [("书A", "A的摘要"), ("书B", "B的摘要")])
+
+                # 不同书的同名章节可共存，不再互相覆盖
+                cursor.execute(
+                    "INSERT INTO plot_arcs VALUES ('第1章','书B','玄幻','B的第1章','{}')"
+                )
+                cursor.execute(
+                    "INSERT OR REPLACE INTO plot_arcs VALUES ('第1章','书A','玄幻','A的新摘要','{}')"
+                )
+                db.commit()
+                rows = cursor.execute(
+                    "SELECT book_name, chapter_id, summary FROM plot_arcs "
+                    "WHERE chapter_id='第1章' ORDER BY book_name"
+                ).fetchall()
+                self.assertEqual(
+                    rows, [("书A", "第1章", "A的新摘要"), ("书B", "第1章", "B的第1章")]
+                )
+                self.assertEqual(
+                    cursor.execute("SELECT COUNT(*) FROM plot_arcs").fetchone()[0], 3
+                )
+                # 迁移幂等
+                with redirect_stdout(io.StringIO()):
+                    db.init_tables()
+                self.assertEqual(
+                    cursor.execute("SELECT COUNT(*) FROM plot_arcs").fetchone()[0], 3
+                )
+            finally:
+                db.close()
+
+
+class TestManifestBackup(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.manifest_path = os.path.join(self._tmp.name, "process_manifest.json")
+        p = patch("core.utils.MANIFEST_FILE", self.manifest_path)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_save_manifest_keeps_previous_version_in_bak(self):
+        from core.utils import load_manifest, save_manifest
+
+        save_manifest({"completed_books": ["A"], "book_progress": {}})
+        save_manifest({"completed_books": ["A", "B"], "book_progress": {}})
+        with open(self.manifest_path, encoding="utf-8") as f:
+            current = json.load(f)
+        with open(self.manifest_path + ".bak", encoding="utf-8") as f:
+            backup = json.load(f)
+        self.assertEqual(current["completed_books"], ["A", "B"])
+        self.assertEqual(backup["completed_books"], ["A"])
+        self.assertFalse(os.path.exists(self.manifest_path + ".bak.tmp"))
+
+    def test_load_manifest_falls_back_to_bak_when_main_corrupted(self):
+        from core.utils import load_manifest, save_manifest
+
+        save_manifest({"completed_books": ["A"], "book_progress": {}})
+        save_manifest({"completed_books": ["A", "B"], "book_progress": {}})
+        Path(self.manifest_path).write_text("{broken json", encoding="utf-8")
+        data = load_manifest()
+        self.assertEqual(data["completed_books"], ["A"])
+        self.assertEqual(data["current_processing"], None)
+        self.assertEqual(data["book_progress"], {})
+
+
 # ===================== 5. ContextAnalyzer / context-push =====================
 
 
@@ -544,8 +664,19 @@ class TestContextAnalyzer(unittest.TestCase):
         excerpts = res["query_strategy"]["excerpts"]
         dialogue = [e for e in excerpts if e.get("table") == "dialogue_samples"]
         self.assertEqual(len(dialogue), 1)
-        self.assertEqual(dialogue[0]["scene_type"], "感情")
+        self.assertEqual(dialogue[0]["scene_type"], ["告白", "亲密"])
         self.assertEqual(dialogue[0]["query"], "宗门 少年")
+
+    def test_action_subtype_uses_real_climax_excerpt_type(self):
+        analyzer = ContextAnalyzer()
+        strategy = analyzer._map_to_query_strategy(
+            {"scene_type": "正文写作", "sub_type": "打斗场景", "key_elements": ["出剑"]},
+            "正文写作",
+        )
+        climax = [
+            e for e in strategy["excerpts"] if e.get("table") == "climax_excerpts"
+        ]
+        self.assertEqual(climax[0]["type"], "决战")
 
     def test_map_strategy_falls_back_to_general_body_writing(self):
         analyzer = ContextAnalyzer()
@@ -609,6 +740,36 @@ class TestCreativeContextPushFilters(_MemoryDBTestCase):
             filters={"scene_type OR 1=1; --": "x"},
         )
         self.assertEqual(rows, [])
+
+    def test_query_table_generic_splits_tokens_and_ands_filters(self):
+        cols = ["book_name", "scene_type", "original_text", "subtext"]
+        # 多关键词按 OR 拆词匹配：两个字都命中不同行
+        rows = creative._query_table_generic(
+            self.cursor, "dialogue_samples", cols, query_text="靠近 争执"
+        )
+        self.assertEqual({r["original_text"] for r in rows}, {"他轻轻靠近她。", "两人争执不下。"})
+        # 过滤条件是硬约束：即使 query 命中“争执”，scene_type 不符也不返回
+        rows = creative._query_table_generic(
+            self.cursor,
+            "dialogue_samples",
+            cols,
+            query_text="靠近 争执",
+            filters={"scene_type": "亲密关系"},
+        )
+        self.assertEqual([r["original_text"] for r in rows], ["他轻轻靠近她。"])
+        # 过滤值支持列表（列表内 OR），用于“告白/亲密”这类多标签
+        rows = creative._query_table_generic(
+            self.cursor,
+            "dialogue_samples",
+            cols,
+            filters={"scene_type": ["亲密关系", "冲突"]},
+        )
+        self.assertEqual(len(rows), 2)
+        # 中文多词空格拼接的 query 不再作为单个 LIKE 短语失效
+        rows = creative._query_table_generic(
+            self.cursor, "dialogue_samples", cols, query_text="靠近 不存在词"
+        )
+        self.assertEqual([r["original_text"] for r in rows], ["他轻轻靠近她。"])
 
     def test_context_push_passes_scene_and_description_filters(self):
         class FakeAnalyzer:
@@ -803,6 +964,38 @@ class TestStageACacheAndInsert(_MemoryDBTestCase):
         self.assertEqual(rows["c1"], "旧有效摘要")
         self.assertEqual(rows["c2"], "新的有效摘要")
         self.assertEqual(stats["plot_arcs"], 1)
+
+    def test_insert_same_chapter_id_in_two_books_coexists_and_graph_nodes_differ(self):
+        graph = FakeGraph()
+        c = self.cursor
+        for book, summary in (("书A", "A摘要" * 15), ("书B", "B摘要" * 15)):
+            stage = object.__new__(StageA)
+            stage.book_name = book
+            stage.category = "玄幻"
+            stage.db = self.db
+            stage.graph = graph
+            stats = stage.insert(
+                (
+                    [
+                        {
+                            "id": "第1章",
+                            "summary": summary,
+                            "character_state": {"主角": "状态"},
+                        }
+                    ],
+                    "玄幻",
+                    set(),
+                )
+            )
+            self.assertEqual(stats["plot_arcs"], 1)
+        rows = c.execute(
+            "SELECT book_name, summary FROM plot_arcs WHERE chapter_id='第1章' ORDER BY book_name"
+        ).fetchall()
+        self.assertEqual([r[0] for r in rows], ["书A", "书B"])
+        self.assertTrue(rows[0][1].startswith("A摘要"))
+        self.assertTrue(rows[1][1].startswith("B摘要"))
+        self.assertIn("chap:书A:第1章", graph.g.nodes)
+        self.assertIn("chap:书B:第1章", graph.g.nodes)
 
 
 class TestNovelAnalyzerLayers(unittest.TestCase):
@@ -1452,6 +1645,19 @@ class TestSettingsAndApiHardening(unittest.TestCase):
             # 带正确 key 通过鉴权（访问不存在的路径得到 404 而非 401）
             resp = client.get("/nonexistent-path", headers={"X-API-Key": "s3cret"})
             self.assertEqual(resp.status_code, 404)
+            # CORS 预检 OPTIONS 不带 API Key 也必须放行，否则浏览器跨域请求全部失败
+            preflight = client.options(
+                "/api/plot/subplots",
+                headers={
+                    "Origin": "http://localhost:5173",
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            self.assertEqual(preflight.status_code, 200)
+            self.assertEqual(
+                preflight.headers.get("access-control-allow-origin"),
+                "http://localhost:5173",
+            )
 
 
 if __name__ == "__main__":

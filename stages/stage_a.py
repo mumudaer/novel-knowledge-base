@@ -364,7 +364,8 @@ class StageA(BaseStage):
                     stats["graph_nodes"] += 1
                 # 直接用本地 graph 变量操作，避免 self.graph.add_node 内部再调 load()
                 graph.add_node(char_node, node_type="character", book_list=self.book_name)
-                chap_edge = f"chap:{chap['id']}"
+                # 章节节点必须带书名前缀，避免不同书的同名章节共用节点
+                chap_edge = f"chap:{self.book_name}:{chap['id']}"
                 if not graph.has_edge(char_node, chap_edge):
                     graph.add_edge(char_node, chap_edge, action=str(char_state)[:50])
                 else:

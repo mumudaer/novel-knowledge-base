@@ -201,14 +201,16 @@ class ContextAnalyzer:
             # 根据子类型细分
             if sub_type in ["打斗场景", "动作场景", "战斗描写"]:
                 strategy["excerpts"].append({"table": "action_scene_samples", "query": query_key})
-                strategy["excerpts"].append({"table": "climax_excerpts", "type": "打斗"})
+                # 生产库 climax_excerpts.excerpt_type 的实际标签为“决战/生死抉择/逆转”等，没有“打斗”
+                strategy["excerpts"].append({"table": "climax_excerpts", "type": "决战"})
                 strategy["techniques"].append({"table": "technique_combinations", "scene_type": "打斗"})
                 strategy["common_mistakes"].append({"table": "common_mistakes", "dimension": "节奏"})
 
             elif sub_type in ["感情线对话", "暧昧对话", "情感对话"]:
                 strategy["excerpts"].append({
                     "table": "dialogue_samples",
-                    "scene_type": "感情",
+                    # 生产库没有“感情”标签，映射到实际存在的“告白/亲密”系列标签
+                    "scene_type": ["告白", "亲密"],
                     "query": query_key,
                 })
                 strategy["techniques"].append({"table": "technique_combinations", "scene_type": "对话"})

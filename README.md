@@ -246,6 +246,16 @@ uvicorn api.main:app --host 0.0.0.0 --port 8000
 
 API 文档访问：`http://localhost:8000/docs`
 
+可选环境变量：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `NOVEL_KB_API_KEY` | 未设置（免鉴权） | 设置后除 `/`、`/health`、`/docs`、`/redoc`、`/openapi.json` 外，请求需带 `X-API-Key` 请求头（或 `api_key` 查询参数）；CORS 预检 `OPTIONS` 自动放行 |
+| `NOVEL_KB_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173` | 逗号分隔的允许跨域来源 |
+| `NOVEL_KB_QUALITY_BLOCK` | 未设置（仅记录） | 设为 `1` 时，质量自检出现 critical 问题会阻止 Stage 标记完成 |
+
+> 进度文件 `novel_kb/process_manifest.json` 每次保存前会自动保留上一版为 `.bak`，主文件损坏时 `load_manifest` 会回退读取备份。
+
 ### 运行测试
 
 测试只依赖标准库 `unittest`，不需要额外安装依赖、不会访问真实数据库或 Ollama：
@@ -255,7 +265,8 @@ API 文档访问：`http://localhost:8000/docs`
 ```
 
 覆盖范围：`as_dict_list` / `generate_id` / `safe_parse_json` / `clean_novel_text`，
-以及 Stage B / Stage C 入库阶段对 LLM 脏输出的容错回归。
+Stage B / Stage C 入库阶段对 LLM 脏输出的容错回归，以及 API 路由、混合检索、
+数据库无损迁移、断点缓存、Chroma / 图谱持久化、可选鉴权等修复的回归测试。
 
 ## 项目结构
 

@@ -1,6 +1,7 @@
 """
 世界观查询接口
 """
+import json
 from typing import Optional
 from fastapi import APIRouter, Query
 from core.db import get_db_manager
@@ -65,21 +66,35 @@ def get_world_timeline(
 @router.get("/conflicts")
 def get_conflicts(
     book_name: str = Query(..., description="书名"),
+    limit: int = Query(50, ge=1, le=500, description="返回数量"),
+    offset: int = Query(0, ge=0, description="偏移量"),
 ):
-    """查询冲突根源"""
+    """查询冲突升级阶梯（来自 Stage H 的 conflict_escalation 表）"""
     db = get_db_manager()
     cursor = db.connect().cursor()
     cursor.execute(
-        "SELECT book_name, module, entity FROM world_settings "
-        "WHERE book_name = ? ORDER BY module, entity",
-        (book_name,),
+        "SELECT id, book_name, conflict_line, escalation_steps_json, escalation_pattern "
+        "FROM conflict_escalation WHERE book_name = ? "
+        "ORDER BY conflict_line, id LIMIT ? OFFSET ?",
+        (book_name, limit, offset),
     )
-    rows = cursor.fetchall()
-
-    results = [
-        {"book_name": r[0], "module": r[1], "entity": r[2]}
-        for r in rows
-    ]
+    results = []
+    for row in cursor.fetchall():
+        try:
+            steps = json.loads(row[3]) if row[3] else []
+        except Exception:
+            steps = []
+        if not isinstance(steps, list):
+            steps = []
+        results.append(
+            {
+                "id": row[0],
+                "book_name": row[1],
+                "conflict_line": row[2],
+                "escalation_steps": steps,
+                "escalation_pattern": row[4] or "",
+            }
+        )
     return {"success": True, "data": results, "total": len(results)}
 
 

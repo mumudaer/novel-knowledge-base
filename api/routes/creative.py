@@ -1128,32 +1128,49 @@ def _query_table_generic(
     limit: int = 3,
     filters: Optional[Dict[str, Any]] = None,
 ) -> List[Dict]:
-    """通用表查询辅助函数（关键词/过滤条件任一命中即返回；都为空时不返回任意行）"""
+    """通用表查询辅助函数。
+
+    - query_text 按空白/逗号拆成多个关键词，关键词之间 OR（每个关键词匹配任一 search_field）；
+    - filters 是硬性约束，多个过滤字段之间 AND；过滤值可为字符串或列表（列表内 OR）；
+    - 关键词与过滤条件之间 AND；全部为空时不返回任意行。
+    """
     if not search_fields:
         search_fields = columns[1:3]  # 默认搜索第2、3个字段
 
     conditions: List[str] = []
     params: List[Any] = []
 
-    if query_text:
-        for field in search_fields:
-            conditions.append(f"{field} LIKE ?")
-            params.append(f"%{query_text}%")
+    tokens = [t for t in re.split(r"[\s,，、;；]+", (query_text or "").strip()) if t]
+    if tokens:
+        token_conds: List[str] = []
+        for token in tokens:
+            for field in search_fields:
+                token_conds.append(f"{field} LIKE ?")
+                params.append(f"%{token}%")
+        conditions.append("(" + " OR ".join(token_conds) + ")")
+
     for field, value in (filters or {}).items():
-        if value is None or value == "":
-            continue
         if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", field):
             continue
-        conditions.append(f"{field} LIKE ?")
-        params.append(f"%{value}%")
+        values = value if isinstance(value, (list, tuple, set)) else [value]
+        values = [v for v in values if v is not None and v != ""]
+        if not values:
+            continue
+        if len(values) == 1:
+            conditions.append(f"{field} LIKE ?")
+        else:
+            conditions.append(
+                "(" + " OR ".join(f"{field} LIKE ?" for _ in values) + ")"
+            )
+        params.extend(f"%{v}%" for v in values)
 
     # 没有检索条件时返回空，避免返回表里任意前几行误导调用方
     if not conditions:
         return []
 
     sql = f"SELECT {', '.join(columns)} FROM {table}"
-    sql += " WHERE " + " OR ".join(conditions)
-    sql += f" LIMIT {limit}"
+    sql += " WHERE " + " AND ".join(conditions)
+    sql += f" LIMIT {int(limit)}"
     cursor.execute(sql, params)
 
     rows = cursor.fetchall()

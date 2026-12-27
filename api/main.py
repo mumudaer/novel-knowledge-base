@@ -48,7 +48,8 @@ async def optional_api_key_auth(request: Request, call_next):
     """可选 API Key 鉴权：设置 NOVEL_KB_API_KEY 后生效，未设置时保持本地免鉴权。"""
     api_key = os.environ.get("NOVEL_KB_API_KEY", "")
     public_paths = {"/", "/health", "/docs", "/redoc", "/openapi.json"}
-    if api_key and request.url.path not in public_paths:
+    # CORS 预检 OPTIONS 请求不带自定义头，必须放行，否则浏览器跨域调用全部失败
+    if api_key and request.method != "OPTIONS" and request.url.path not in public_paths:
         provided = request.headers.get("X-API-Key", "") or request.query_params.get(
             "api_key", ""
         )
